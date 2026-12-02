@@ -246,7 +246,7 @@ function normalizeAllowedOrigins(value) {
 
 function createProxyExposureGuard({ authToken, deploymentMode, trustedProxies = [] }) {
   return function proxyExposureGuard(req, res, next) {
-    const proxyHeaders = ["forwarded", "x-forwarded-for", "x-forwarded-host", "x-forwarded-proto", "x-real-ip"];
+    const proxyHeaders = ["forwarded", "x-forwarded-for", "x-forwarded-host", "x-forwarded-proto", "x-real-ip", "cf-connecting-ip", "true-client-ip"];
     const forwarded = proxyHeaders.some((name) => String(req.headers?.[name] ?? "").trim() !== "");
     if (forwarded && deploymentMode === "direct_local") {
       return res.status(403).json({
@@ -841,6 +841,9 @@ export async function createRuntime(opts = {}) {
     deploymentMode,
     publicSurfaceMode,
     verifiedHttps,
+    allowUnauthenticatedLocalControl,
+    enforceIdentityHeaders,
+    trustedProxiesConfigured: trustedProxies.length > 0,
   });
 
   if (authToken && authToken.length < 32) {
