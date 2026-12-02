@@ -146,6 +146,7 @@ npm run check:next
 npm run check:production
 npm run test:dashboard-public-surface
 npm run test:dashboard-safety
+npm run test:dashboard-proof
 npm run check:council
 ```
 
@@ -157,4 +158,4 @@ npm run check:council
 - `/api/a2a/incoming` is a single-runtime, shared-secret signed JSON ingress proof. It does not prove external peer identity, signed responses, distributed replay protection, or cross-runtime interoperability. The local signed A2A ingress boundary is verified by deterministic tests; public interoperability remains future work.
 - CouncilEngine remains an offline verification helper, not consumer chat authority.
 - Redis, external providers, and model backends can be offline; the runtime and dashboard report degraded or unavailable states explicitly rather than faking health.
-- Operator captured the W-0106 walkthrough screenshots offline. No repository path or PR attachment is recorded in this checkout, so this is operator-observed evidence rather than a repository-verifiable launch artifact. W-0106 is operationally resolved.
+- Operator captured the W-0106 walkthrough screenshots offline. No repository path or PR attachment is recorded in this checkout, so this is operator-observed evidence rather than a repository-verifiable launch artifact. W-0106 is operationally resolved. Deterministic HTTP, session-cookie isolation, anti-slop, and Operator Inbox/Budget API proof is committed at [`docs/evidence/w0106_dashboard_mechanical_proof.json`](docs/evidence/w0106_dashboard_mechanical_proof.json) and verified in CI via `npm run test:dashboard-proof` without browser dependencies.

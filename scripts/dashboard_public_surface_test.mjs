@@ -463,6 +463,8 @@ async function run() {
       "/api/operator/tension-map",
       "/api/operator/job-opportunities",
       "/api/operator/council-bridge-status",
+      "/api/operator/inbox",
+      "/api/operator/budget-status",
     ];
     for (const route of apiRoutes) {
       const response = await fetch(`${base}${route}`, { headers });

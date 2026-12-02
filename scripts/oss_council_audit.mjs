@@ -291,6 +291,7 @@ async function runAudit() {
     "scripts/ops_hardening_and_backup_test.mjs",
     "scripts/memory_leak_load_test.mjs",
     "scripts/secret_scan_check.mjs",
+    "scripts/dashboard_proof_capture.mjs",
   ];
 
   let syntaxFailed = false;
@@ -457,6 +458,7 @@ async function runAudit() {
     { name: "Ops Hardening, Backup/Restore & Key Rotation Suite", script: "scripts/ops_hardening_and_backup_test.mjs" },
     { name: "Memory-Leak & Bounded Retention Load Suite", script: "scripts/memory_leak_load_test.mjs" },
     { name: "Deterministic Repository Secret Scan", script: "scripts/secret_scan_check.mjs" },
+    { name: "Dashboard Mechanical Proof Suite", script: "scripts/dashboard_proof_capture.mjs" },
   ];
 
   let execFailed = false;
