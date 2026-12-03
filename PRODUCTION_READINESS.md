@@ -66,6 +66,24 @@ Before any hosted/client-facing release, collect:
 - Do not add onchain signing or delegated action flows unless capabilities are time-bounded, parameter-bounded, revocable, and auditable.
 - Do not overclaim production maturity; missing proof means the item remains `operator overlay` or `planning candidate`.
 
+## Exposure Boundary (Enforced, Fail-Closed)
+
+Default posture: Dizzy binds to `127.0.0.1` in `direct_local` mode. Leaving loopback is an explicit, authenticated opt-in; unsafe combinations **refuse to start** rather than degrade or fail open. Enforced at `createRuntime` startup via `validateRuntimeSafetyConfig` (`lib/runtime_config.mjs`) and per request via `createProxyExposureGuard` (`agent_server.mjs`).
+
+| Posture | Enforced result | Proof |
+| --- | --- | --- |
+| `DIZZY_BIND_HOST` non-loopback with `DIZZY_DEPLOYMENT_MODE=direct_local` | Refuse to start | `scripts/safety_checks.mjs` (`testRuntimeConfigValidation`) |
+| `DIZZY_BIND_HOST` non-loopback without `DIZZY_AUTH_TOKEN` | Refuse to start | `scripts/safety_checks.mjs` (`testRuntimeConfigValidation`) |
+| `proxied` or `hosted` without `DIZZY_AUTH_TOKEN`, or token shorter than 32 chars | Refuse to start | `scripts/safety_checks.mjs` (`testRuntimeConfigValidation`) |
+| `DIZZY_ALLOW_UNAUTHENTICATED_LOCAL_CONTROL=1` with any posture other than `direct_local` + loopback bind | Refuse to start (a same-host reverse proxy or tunnel connects from `127.0.0.1`, which would otherwise bypass auth) | `scripts/safety_checks.mjs` (`testRuntimeConfigValidation`, `testForwardedRequestsRequireAuthentication`) |
+| `DIZZY_ENFORCE_IDENTITY_HEADERS=1` without `DIZZY_DEPLOYMENT_MODE=proxied` and `DIZZY_TRUSTED_PROXIES` | Refuse to start | `scripts/safety_checks.mjs` (`testRuntimeConfigValidation`) |
+| `DIZZY_VERIFIED_HTTPS=1` in `direct_local` | Refuse to start | `scripts/safety_checks.mjs` (`testRuntimeConfigValidation`) |
+| `proxied` or `hosted` without `DIZZY_TRUSTED_PROXIES` | Starts with warning; every forwarded request returns `403` | `scripts/safety_checks.mjs` (`testRuntimeConfigValidation`) |
+| Request carrying `Forwarded`, `X-Forwarded-*`, `X-Real-IP`, `CF-Connecting-IP`, or `True-Client-IP` in `direct_local` | `403` per request (catches tunnels pointed at loopback) | `scripts/safety_checks.mjs` (`testForwardedRequestsRequireAuthentication`) |
+| Forwarded request from a peer not in `DIZZY_TRUSTED_PROXIES` | `403` per request | `scripts/safety_checks.mjs` (`testForwardedRequestsRequireAuthentication`) |
+
+Known physical limit: a tunnel or local port forwarder that strips every forwarding header is indistinguishable from a local socket peer. Never point header-stripping tunnels at an unauthenticated `direct_local` instance; use `DIZZY_DEPLOYMENT_MODE=proxied` with a 32+ char `DIZZY_AUTH_TOKEN` and explicit `DIZZY_TRUSTED_PROXIES`.
+
 ## Current Proof Matrix (2026-08-27)
 
 - **Route & Auth Inventory**: Operator Dashboard (`/`) is protected by loopback-only cookie-based auth (`W-0058`). Agent Execute API (`/agent/execute`) is guarded by explicit route failure receipts and latency bands. Telemetry (`/api/operator/receipts-telemetry`) has isolated read-only loopback access. SSE Stream (`/agent/execute/stream`) is handled by execute-token scopes with backpressure handling (`W-0099`).

@@ -2344,6 +2344,53 @@ function testRuntimeConfigValidation() {
       toolMode: "inline",
     });
   });
+
+  // Fail-closed: unauthenticated-loopback override must never combine with a
+  // proxy, hosted, or non-loopback posture (a same-host proxy looks like loopback).
+  const strongAuth = {
+    authTokenConfigured: true,
+    authTokenLength: 48,
+    publicSurfaceMode: "closed",
+    chatBackend: "",
+    toolMode: "inline",
+  };
+  for (const posture of [
+    { bindHost: "127.0.0.1", deploymentMode: "proxied", trustedProxiesConfigured: true },
+    { bindHost: "0.0.0.0", deploymentMode: "hosted", trustedProxiesConfigured: true },
+    { bindHost: "0.0.0.0", deploymentMode: "direct_local" },
+  ]) {
+    assert.throws(
+      () => assertRuntimeSafetyConfig({ ...strongAuth, ...posture, allowUnauthenticatedLocalControl: true }),
+      /DIZZY_ALLOW_UNAUTHENTICATED_LOCAL_CONTROL=1 is only allowed/,
+      `override must be refused for ${JSON.stringify(posture)}`,
+    );
+  }
+  assert.doesNotThrow(() => assertRuntimeSafetyConfig({
+    ...strongAuth,
+    authTokenConfigured: false,
+    authTokenLength: 0,
+    bindHost: "127.0.0.1",
+    deploymentMode: "direct_local",
+    allowUnauthenticatedLocalControl: true,
+  }));
+
+  assert.throws(
+    () => assertRuntimeSafetyConfig({ ...strongAuth, bindHost: "127.0.0.1", deploymentMode: "direct_local", enforceIdentityHeaders: true }),
+    /DIZZY_ENFORCE_IDENTITY_HEADERS=1 requires DIZZY_DEPLOYMENT_MODE=proxied/,
+  );
+  assert.throws(
+    () => assertRuntimeSafetyConfig({ ...strongAuth, bindHost: "127.0.0.1", deploymentMode: "proxied", enforceIdentityHeaders: true, trustedProxiesConfigured: false }),
+    /DIZZY_ENFORCE_IDENTITY_HEADERS=1 requires DIZZY_TRUSTED_PROXIES/,
+  );
+
+  const proxiedNoTrusted = validateRuntimeSafetyConfig({
+    ...strongAuth,
+    bindHost: "127.0.0.1",
+    deploymentMode: "proxied",
+    trustedProxiesConfigured: false,
+  });
+  assert.equal(proxiedNoTrusted.errors.length, 0);
+  assert.match(proxiedNoTrusted.warnings.join(" "), /without DIZZY_TRUSTED_PROXIES/);
 }
 
 function testModelRoutingRoles() {
@@ -3865,6 +3912,19 @@ function testRateLimitBucketPruning() {
 testRateLimitBucketPruning();
 
 async function testForwardedRequestsRequireAuthentication() {
+  await assert.rejects(
+    () => startServer({
+      port: 0,
+      bindHost: "127.0.0.1",
+      authToken: STRONG_TEST_AUTH_TOKEN,
+      redisUrl: "",
+      deploymentMode: "proxied",
+      trustedProxies: "127.0.0.1",
+      allowUnauthenticatedLocalControl: true,
+    }),
+    /DIZZY_ALLOW_UNAUTHENTICATED_LOCAL_CONTROL=1 is only allowed/,
+  );
+
   const unauthenticated = await startServer({
     port: 0,
     bindHost: "127.0.0.1",
@@ -3877,6 +3937,12 @@ async function testForwardedRequestsRequireAuthentication() {
     });
     assert.equal(blocked.status, 403);
     assert.match((await blocked.json()).error, /disabled in direct_local mode/i);
+    for (const header of ["cf-connecting-ip", "true-client-ip"]) {
+      const tunneled = await fetch(`http://127.0.0.1:${unauthenticated.boundPort}/state?zone=private`, {
+        headers: { [header]: "203.0.113.10" },
+      });
+      assert.equal(tunneled.status, 403, `${header} must be treated as forwarded traffic`);
+    }
   } finally {
     await unauthenticated.stop();
   }

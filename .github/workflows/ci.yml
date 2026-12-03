@@ -52,6 +52,7 @@ jobs:
           npm run smoke
           npm test
           npm run test:workflow-states
+          npm run test:dashboard-proof
 
       - name: 3. Tool Sandbox & Guardrail Safety
         working-directory: Dizzy-the-Polymath

@@ -51,8 +51,6 @@ If this map conflicts with `DESIGN.md`, `DESIGN.md` wins.
 - `ROADMAP_CORE.md`
 - `context-tree.json`
 - `EXPERIMENT_RECONCILIATION.md`
-- `BOUNTY_SCOUT_HANDOFF_2026-09-02.md`
-- `CODEX_55_HANDOFF.md`
 - `PR_W0068_DESCRIPTION.md`
 - `proof_dossier.md`
 
@@ -156,8 +154,6 @@ These files may carry optional economic, strategy, or campaign-specific orientat
 ## Local Artifacts / Cleanup Candidates
 
 - `dizzylogofull.png`
-- `DRIPS_WAVE8_PAYMENT_INQUIRY_2026-09-06.md`
-- `BOUNTY_OPS_HANDOFF_2026-09-07.md`
 
 Root scratch probes should be archived under ignored runtime storage such as `runtime/local-artifacts/` rather than kept beside governing files. `dizzylogofull.png` is a root asset used by the README and `/assets/logo`; it should not be read as doctrine.
 

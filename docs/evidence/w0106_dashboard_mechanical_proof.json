@@ -1,0 +1,63 @@
+{
+  "schema_version": "dizzy.dashboard_proof.v1",
+  "work_item": "W-0106",
+  "status": "VERIFIED_MECHANICAL_PROOF",
+  "evidence_scope": "Deterministic local HTTP, session-cookie, DOM-structure, anti-slop, and Operator Inbox/Budget API contract proof (zero headless-browser dependencies; visual pixel screenshots remain offline operator-captured evidence).",
+  "assets": {
+    "html_sha256": "A0AA4E62952889108268BBEB30E53AE42474DAF8D559F59A505660552F4601BD",
+    "js_sha256": "B12B41B380D47A3F3178293DA6B27B196F72879C16BC01CA0E102F83FF5BD51A",
+    "combined_surface_digest": "31E49F55C937ED1451B1626CCEB909A0AECE51E85924A4DE325A8086F18D4961"
+  },
+  "anti_slop": {
+    "banned_terms_checked": 11,
+    "violations_detected": 0,
+    "compliant": true
+  },
+  "truthfulness": {
+    "neutral_defaults_verified": true,
+    "simulation_action_labels_verified": true,
+    "aria_live_verified": true,
+    "unauthenticated_isolation_verified": true,
+    "unauthenticated_probe_status": {
+      "/dashboard": 401,
+      "/api/operator/receipts-telemetry": 401,
+      "/api/operator/inbox": 401,
+      "/api/operator/budget-status": 401
+    }
+  },
+  "operator_surfaces": {
+    "inbox_dom_verified": true,
+    "inbox_api_verified": true,
+    "inbox_envelope_keys": [
+      "inbox",
+      "ok"
+    ],
+    "inbox_snapshot_keys": [
+      "counts",
+      "empty_state_message",
+      "items",
+      "raw_tool_logs_included",
+      "schema_version",
+      "surface_mode",
+      "timestamp"
+    ],
+    "budget_dom_verified": true,
+    "budget_api_verified": true,
+    "budget_telemetry_keys": [
+      "active_sessions_count",
+      "alerts",
+      "hourly_utilization_ratio",
+      "lifetime_cost_usd",
+      "limits",
+      "rolling_hourly_usd",
+      "schema_version",
+      "session_id",
+      "session_used_usd",
+      "session_utilization_ratio",
+      "state",
+      "total_executions",
+      "trip_reason",
+      "tripped_at"
+    ]
+  }
+}
