@@ -48,25 +48,25 @@ Rather than loading entire review ledgers or relying on chunked vector search, t
       ]
     },
     {
-      "id": "reviews.synthesis_ledger",
-      "path": "reviews/oss_model_synthesis_ledger.md",
+      "id": "docs.provenance_audit",
+      "path": "docs/external_pattern_license_audit.md",
       "authority": "decision_artifact",
-      "freshness": "2026-07-23",
-      "summary": "Multi-model OSS review synthesis, accepted test assertions, and onboarding gates.",
+      "freshness": "2026-12-04",
+      "summary": "External pattern license audit, clean-room provenance matrix, and W-0112 CouncilEngine reconciliation.",
       "sections": [
-        {"title": "Consensus Findings", "lines": "L45-L70"},
-        {"title": "Candidate Assertions", "lines": "L71-L90"}
+        {"title": "Known/Carried Sources", "lines": "L48-L64"},
+        {"title": "Sidecar Promotion Reconciliation", "lines": "L74-L94"}
       ]
     },
     {
-      "id": "planning.orchestration",
-      "path": "reviews/low_credit_antigravity_oss_orchestration.md",
+      "id": "planning.reconciliation",
+      "path": "EXPERIMENT_RECONCILIATION.md",
       "authority": "control_handoff",
-      "freshness": "2026-07-25",
-      "summary": "Low-credit momentum plan, Ollama local model bench execution script, and Antigravity kickoff boundaries.",
+      "freshness": "2026-12-03",
+      "summary": "Branch reconciliation ledger, dependency hygiene evidence, and public readiness audit trail.",
       "sections": [
-        {"title": "Snapshot Gate", "lines": "L7-L30"},
-        {"title": "Local Commands", "lines": "L113-L190"}
+        {"title": "Reconciled Branches", "lines": "L1-L30"},
+        {"title": "Dependency Overrides", "lines": "L31-L60"}
       ]
     }
   ]

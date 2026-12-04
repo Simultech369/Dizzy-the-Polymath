@@ -76,7 +76,7 @@ function runCheck() {
   if (Array.isArray(data.nodes)) {
     for (const node of data.nodes) {
       let targetLineCount = 0;
-      if (node.path && node.path !== "reviews/oss_model_synthesis_ledger.md") {
+      if (node.path) {
         const abs = path.resolve(process.cwd(), node.path);
         if (!fs.existsSync(abs)) {
           console.warn(`[WARN] Node ${node.id} references missing path: ${node.path}`);
