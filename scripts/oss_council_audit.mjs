@@ -292,6 +292,8 @@ async function runAudit() {
     "scripts/memory_leak_load_test.mjs",
     "scripts/secret_scan_check.mjs",
     "scripts/dashboard_proof_capture.mjs",
+    "lib/a2a_council_live_bridge.mjs",
+    "scripts/a2a_council_live_hitl_test.mjs",
   ];
 
   let syntaxFailed = false;
@@ -459,6 +461,7 @@ async function runAudit() {
     { name: "Memory-Leak & Bounded Retention Load Suite", script: "scripts/memory_leak_load_test.mjs" },
     { name: "Deterministic Repository Secret Scan", script: "scripts/secret_scan_check.mjs" },
     { name: "Dashboard Mechanical Proof Suite", script: "scripts/dashboard_proof_capture.mjs" },
+    { name: "Live A2A -> CouncilEngine -> HITL Replay Suite", script: "scripts/a2a_council_live_hitl_test.mjs" },
   ];
 
   let execFailed = false;

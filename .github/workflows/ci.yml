@@ -96,6 +96,7 @@ jobs:
         run: |
           npm run test:node-python-bridge-contract
           npm run test:dizzy-council-contract
+          npm run test:a2a-council-live-hitl
 
   pr-security-scans:
     name: PR Dependency Vulnerability & Secret Scans

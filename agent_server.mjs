@@ -59,6 +59,10 @@ import { RunawayExecutionWatchdog } from "./lib/runaway_execution_watchdog.mjs";
 import { UnifiedAuditLedger } from "./lib/unified_audit_ledger.mjs";
 import { EventTriggerRouter } from "./lib/event_trigger_router.mjs";
 import { OperatorInboxStore } from "./lib/operator_inbox.mjs";
+import {
+  dispatchNextA2AToCouncilHitl,
+  acknowledgeLinkedA2ALease,
+} from "./lib/a2a_council_live_bridge.mjs";
 
 export { pruneExpiredRateLimitBuckets };
 
@@ -175,6 +179,7 @@ function isDashboardRoute(pathname) {
     || pathname === "/api/operator/daemon-hygiene/prune"
     || pathname === "/api/operator/inbox"
     || pathname === "/api/operator/inbox/resolve"
+    || pathname === "/api/operator/a2a/dispatch-next"
     || pathname === "/api/operator/audit-replay"
     || pathname === "/api/operator/budget-status"
     || pathname === "/api/operator/budget-reset"
@@ -2087,6 +2092,26 @@ export async function createRuntime(opts = {}) {
     res.json({ ok: true, inbox });
   });
 
+  app.post("/api/operator/a2a/dispatch-next", operatorDashboardMutationAuthGuard, (req, res) => {
+    try {
+      const recipientId = String(req.body?.recipient_id || "oss_council").trim() || "oss_council";
+      const result = dispatchNextA2AToCouncilHitl({
+        a2aMailboxQueue,
+        hitlApprovalGateway,
+        unifiedAuditLedger,
+        recipientId,
+      });
+      return res.json(result);
+    } catch (err) {
+      const status = err?.code === "COUNCIL_ENGINE_UNAVAILABLE" ? 503 : 400;
+      return res.status(status).json({
+        ok: false,
+        code: err?.code || "A2A_COUNCIL_DISPATCH_FAILED",
+        error: String(err?.message || "Failed to dispatch A2A task to CouncilEngine"),
+      });
+    }
+  });
+
   app.post("/api/operator/inbox/resolve", operatorDashboardMutationAuthGuard, (req, res) => {
     try {
       const action = String(req.body?.action || "").trim().toLowerCase();
@@ -2124,7 +2149,16 @@ export async function createRuntime(opts = {}) {
           summary: `Operator ${resolved.workflow_state} checkpoint '${resolved.checkpoint_id}'`,
           receiptSha256: resolved.resolution_receipt.resolution_sha256,
         });
-        return res.json({ ok: true, result: resolved });
+        const a2aAck = action === "reject"
+          ? acknowledgeLinkedA2ALease({
+            runId: resolved.run_id || null,
+            outcome: "REJECTED_BY_OPERATOR",
+            hitlApprovalGateway,
+            a2aMailboxQueue,
+            unifiedAuditLedger,
+          })
+          : null;
+        return res.json({ ok: true, result: resolved, ...(a2aAck ? { a2a_ack: a2aAck } : {}) });
       }
 
       if (action === "resume") {
@@ -2141,7 +2175,14 @@ export async function createRuntime(opts = {}) {
           status: "resumed",
           summary: `Resumed approved checkpoint '${resumed.checkpoint_id}'`,
         });
-        return res.json({ ok: true, result: resumed });
+        const a2aAck = acknowledgeLinkedA2ALease({
+          runId: resumed.run_id || req.body?.run_id || null,
+          outcome: "APPROVED_AND_RESUMED",
+          hitlApprovalGateway,
+          a2aMailboxQueue,
+          unifiedAuditLedger,
+        });
+        return res.json({ ok: true, result: resumed, ...(a2aAck ? { a2a_ack: a2aAck } : {}) });
       }
 
       if (action === "answer_question") {
