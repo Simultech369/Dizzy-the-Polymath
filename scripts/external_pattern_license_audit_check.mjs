@@ -3,7 +3,7 @@ import path from "path";
 
 const ROOT = process.cwd();
 
-const AUDIT_PATH = "reviews/external_pattern_license_audit.md";
+const AUDIT_PATH = "docs/external_pattern_license_audit.md";
 const REFERENCE_PATH = "REFERENCE_PATTERNS.md";
 const FILE_ROLES_PATH = "FILE_ROLES.md";
 const GITIGNORE_PATH = ".gitignore";
@@ -220,7 +220,7 @@ function main() {
 
   requirePattern(issues, REFERENCE_PATH, referenceText, /Local clones under `_ext\/` and `_external\/` are research inputs/i, "external clone quarantine rule");
   requirePattern(issues, REFERENCE_PATH, referenceText, /copied source code or distinctive structure unless the license and attribution path are explicitly reviewed/i, "copy/structure license boundary");
-  requirePattern(issues, REFERENCE_PATH, referenceText, /Track retrospective concerns in `reviews\/external_pattern_license_audit\.md`/i, "audit path pointer");
+  requirePattern(issues, REFERENCE_PATH, referenceText, /Track retrospective concerns in `docs\/external_pattern_license_audit\.md`/i, "audit path pointer");
   requirePattern(issues, REFERENCE_PATH, referenceText, /Complete W-0102 before promoting new external-reference material/i, "W-0102 promotion blocker");
 
   requirePattern(issues, FILE_ROLES_PATH, fileRolesText, /## Ignored External Reference Clones/i, "ignored external clone role section");

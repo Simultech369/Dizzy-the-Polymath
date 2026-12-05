@@ -12,7 +12,7 @@ console.log("[test:third-party-notices] Starting test suite...");
 
 // Test 1: Parse audit source rows from actual audit markdown
 {
-  const auditPath = path.resolve(process.cwd(), "reviews/external_pattern_license_audit.md");
+  const auditPath = path.resolve(process.cwd(), "docs/external_pattern_license_audit.md");
   const content = fs.readFileSync(auditPath, "utf8");
   const rows = parseAuditSourceRows(content);
   assert.equal(rows.length, 12);

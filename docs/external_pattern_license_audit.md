@@ -73,31 +73,20 @@ Before public/client-facing distribution or a broad W-0068 staging claim:
 
 ## Python Council Sidecar Provenance & Promotion Checklist
 
-Status: quarantined offline research sidecar (`scratch/council_engine/`)
-Audited date: 2026-09-04
-Scope: `bridge_rehearsal_runner.py`, `task_delegation_router.py`, `bounty_adversarial_assembly_line.py`, `opportunity_a2a_workflow_engine.py`
-Defect receipt: `reviews/quarantine_defect_receipt_python_sidecar.md` (`advisory_receipt`)
-Bridge contract: `docs/node_python_council_bridge_contract.md`
+Status: narrow W-0112 bridge contract promoted to sibling repository (`Simultech369/CouncilEngine`); legacy scratch prototypes retired
+Updated date: 2026-12-04 (originally audited 2026-09-04)
+Scope: promoted `bridge_rehearsal_runner.py` and `task_router.py` (`AgentTaskRouter`, superseding scratch `task_delegation_router.py`); unpromoted scratch modules `bounty_adversarial_assembly_line.py` and `opportunity_a2a_workflow_engine.py`
+Bridge contract: [`node_python_council_bridge_contract.md`](node_python_council_bridge_contract.md)
 
 ### Provenance & Licensing Status
-- **Origin**: Internal scratch engineering prototype developed in Antigravity session scratch space (`council_engine/`).
-- **External Code Borrowing**: None. Synthesized from first principles with zero direct code or distinctive structure copied from external repos. No unmanaged external dependencies or LLM model-call APIs imported.
-- **Authority / Runtime Boundary**: Quarantined offline. Does not run in production path or govern live Node runtime. It is treated as offline research evidence and evaluation fixture material.
+- **Origin**: First-party clean-room implementation (`Simultech369/CouncilEngine`).
+- **External Code Borrowing**: None. Synthesized from first principles with zero direct code or distinctive structure copied from external repos.
+- **Authority / Runtime Boundary**: Offline deterministic verification helper invoked by Dizzy over explicit request/response contracts (`rehearsal_receipt` authority until dual-control HITL sign-off).
 
-### Promotion Blockers
-Before any component of the Python Council sidecar can be promoted into the live repo tree or test suite, the following technical gates must be cleared:
-
-1. **Bridge Payload Integrity & Hash Scope**:
-   - Original finding: `bridge_rehearsal_runner.py` accepted a tampered title with a reused hash because it only checked for `payload_sha256` presence.
-   - Follow-up sidecar probe: the quarantined runner now recomputes a compact sorted-key SHA-256 and rejects a tampered title with the old digest. This is sidecar repair evidence only.
-   - Remaining contract blocker: the repaired sidecar currently overloads `bounty_task.payload_sha256` as the full bridge payload digest. W-0112 reserves `integrity.payload_sha256` for the full bridge payload digest and preserves `payload.bounty_task.payload_sha256` as the task-level digest.
-   - *Requirement*: Satisfy the Node-owned W-0112 contract fixture before emitting dispatch receipts that count beyond rehearsal evidence.
-
-2. **Rigorous Clean-Room Provenance Verification**:
-   - `bounty_adversarial_assembly_line.py` (line 83) currently uses a naive placeholder heuristic (checking `len > 0` and absence of `"Borrowed without attribution"` marker) to declare clean-room provenance verified.
-   - *Requirement*: Replace naive string check with deterministic AST-level license/provenance scanning, exact token matching, or hash-bound clean-room proof oracles.
-
-3. **Narrow Mechanism Promotion Only**:
-   - Do not promote the entire Python sidecar monolith into the runtime.
-   - Promote only narrow, well-bounded mechanisms: specifically tests, fixtures, or a document-backed bridge specification first.
-   - A repaired sidecar can provide `rehearsal_receipt` evidence; runtime authority still requires a `promotion_receipt` from the Node council gate.
+### Promotion Gate Reconciliation (W-0112)
+1. **Bridge Payload Integrity & Hash Scope (RESOLVED in `CouncilEngine`)**:
+   - `CouncilEngine/bridge_rehearsal_runner.py` verifies `integrity.payload_sha256` with `hmac.compare_digest` over canonical `dizzy.stable_json.sort_keys.no_whitespace.v1` JSON and explicitly rejects hash-scope collisions when `payload.bounty_task.payload_sha256` reuses the outer bridge digest.
+2. **Quarantined Scratch Modules Not Promoted (CLOSED BY EXCLUSION)**:
+   - Scratch `bounty_adversarial_assembly_line.py` (which carried a placeholder clean-room string heuristic) and `opportunity_a2a_workflow_engine.py` were excluded from `Simultech369/CouncilEngine`. Static CWE checks in `CouncilEngine` live in deterministic `ast.parse` analyzers (`bounty_vulnerability_engine.py`).
+3. **Narrow Mechanism Promotion Only (ENFORCED)**:
+   - Authoritative `CouncilEngine` root modules stay limited to router, human-approval gate, receipt contracts, AST/CWE verifiers, and the bounded model gateway (`experimental/` holds research engines). Runtime promotion authority still requires human approval (`waiting_for_approval -> approved -> resumed`) in Dizzy's Operator Inbox.

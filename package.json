@@ -102,6 +102,7 @@
         "test:event-triggers": "node ./scripts/event_trigger_router_test.mjs",
         "test:work-type-routing": "node ./scripts/work_type_and_fallback_test.mjs",
         "test:dizzy-council-contract": "node ./scripts/dizzy_council_approval_contract_test.mjs",
+        "test:a2a-council-live-hitl": "node ./scripts/a2a_council_live_hitl_test.mjs",
         "test:attack-suite": "node ./scripts/automated_attack_suite.mjs",
         "test:checkpoint-restore": "node ./scripts/checkpoint_restore_resume_test.mjs",
         "test:ops-hardening": "node ./scripts/ops_hardening_and_backup_test.mjs",

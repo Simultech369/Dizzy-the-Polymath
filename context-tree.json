@@ -40,14 +40,14 @@
       ]
     },
     {
-      "id": "reviews.synthesis",
-      "path": "reviews/oss_model_synthesis_ledger.md",
+      "id": "docs.provenance_audit",
+      "path": "docs/external_pattern_license_audit.md",
       "authority": "decision_artifact",
-      "summary": "Multi-model synthesis ledger tracking evaluated model signals, consensus findings, exclusions, and dropped/deferred claims.",
+      "summary": "External pattern license audit, clean-room provenance matrix, and W-0112 CouncilEngine promotion reconciliation.",
       "sections": [
-        { "title": "Consensus Findings & Disagreements", "line_start": 45, "line_end": 56 },
-        { "title": "Next-Slice Recommendation & Exclusions", "line_start": 72, "line_end": 85 },
-        { "title": "Dropped & Deferred Claims Appendix", "line_start": 91, "line_end": 110 }
+        { "title": "Known/Carried Sources To Review", "line_start": 48, "line_end": 64 },
+        { "title": "Release Gate", "line_start": 65, "line_end": 73 },
+        { "title": "Python Council Sidecar Provenance & Promotion Checklist", "line_start": 74, "line_end": 93 }
       ]
     },
     {

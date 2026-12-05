@@ -61,7 +61,7 @@ License hygiene:
 - Before public distribution of any borrowed source, verify the upstream license text, copyright notices, NOTICE file, patent/grant conditions, dependency licenses, and whether modified files must be marked.
 - For Apache-2.0 sources, explicitly check retained copyright/license notices, changed-file marking, and NOTICE carry-forward duties against the official license text: https://www.apache.org/licenses/LICENSE-2.0.
 - If the license path is unclear, park the pattern, rewrite from first principles, or remove the borrowed material until attribution and redistribution duties are resolved.
-- Track retrospective concerns in `reviews/external_pattern_license_audit.md`; do not rely on memory or chat summaries for licensing provenance.
+- Track retrospective concerns in `docs/external_pattern_license_audit.md`; do not rely on memory or chat summaries for licensing provenance.
 
 Current license/provenance TODO:
 

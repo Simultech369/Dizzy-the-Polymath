@@ -9,7 +9,7 @@ export function sha256Hex(value) {
 }
 
 /**
- * Parses markdown table rows from reviews/external_pattern_license_audit.md
+ * Parses markdown table rows from docs/external_pattern_license_audit.md
  */
 export function parseAuditSourceRows(auditMarkdown) {
   const rows = [];
@@ -92,7 +92,7 @@ in the Software without restriction...
  * Generates THIRD_PARTY_NOTICES.md and emits a verification receipt.
  */
 export function generateThirdPartyNotices({
-  auditPath = "reviews/external_pattern_license_audit.md",
+  auditPath = "docs/external_pattern_license_audit.md",
   outputPath = "THIRD_PARTY_NOTICES.md",
   write = false,
 } = {}) {
