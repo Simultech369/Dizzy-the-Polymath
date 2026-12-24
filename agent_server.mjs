@@ -2142,8 +2142,81 @@ export async function createRuntime(opts = {}) {
     }
   });
 
+  const inboxResolveIdempotency = new Map();
+  const INBOX_IDEMPOTENCY_TTL_MS = 15 * 60 * 1000;
+  const INBOX_IDEMPOTENCY_MAX_ENTRIES = 500;
+
+  function pruneInboxResolveIdempotency(nowMs = Date.now()) {
+    for (const [k, entry] of inboxResolveIdempotency.entries()) {
+      if (nowMs - entry.storedAt > INBOX_IDEMPOTENCY_TTL_MS) {
+        inboxResolveIdempotency.delete(k);
+      }
+    }
+    while (inboxResolveIdempotency.size > INBOX_IDEMPOTENCY_MAX_ENTRIES) {
+      const oldestKey = inboxResolveIdempotency.keys().next().value;
+      if (oldestKey === undefined) break;
+      inboxResolveIdempotency.delete(oldestKey);
+    }
+  }
+
   app.post("/api/operator/inbox/resolve", operatorDashboardMutationAuthGuard, (req, res) => {
     try {
+      const rawIdempotencyKey = req.header("idempotency-key");
+      let idempotencyCacheKey = null;
+      let requestFingerprint = null;
+      if (rawIdempotencyKey !== undefined) {
+        const trimmedKey = String(rawIdempotencyKey).trim();
+        if (!trimmedKey || trimmedKey.length > 128 || !/^[!-~]{1,128}$/.test(trimmedKey)) {
+          return res.status(400).json({
+            ok: false,
+            code: "INVALID_IDEMPOTENCY_KEY",
+            error: "Invalid Idempotency-Key header format",
+          });
+        }
+        pruneInboxResolveIdempotency();
+        idempotencyCacheKey = `route:/api/operator/inbox/resolve|key:${trimmedKey}`;
+        requestFingerprint = sha256Hex(JSON.stringify({
+          action: String(req.body?.action || "").trim().toLowerCase(),
+          resume_token: String(req.body?.resume_token || ""),
+          run_id: req.body?.run_id ?? null,
+          action_type: req.body?.action_type ?? null,
+          action_payload: req.body?.action_payload ?? null,
+          context: req.body?.context ?? null,
+          question_id: req.body?.question_id ?? null,
+          answer: req.body?.answer ?? null,
+          approver_id: req.body?.approver_id ?? null,
+          actor_id: req.body?.actor_id ?? null,
+          reason: req.body?.reason ?? null,
+        }));
+        const cached = inboxResolveIdempotency.get(idempotencyCacheKey);
+        if (cached) {
+          if (cached.fingerprint !== requestFingerprint) {
+            return res.status(409).json({
+              ok: false,
+              code: "IDEMPOTENCY_KEY_CONFLICT",
+              error: "Idempotency-Key was already used with a different request payload.",
+            });
+          }
+          res.setHeader("Idempotency-Replayed", "true");
+          return res.status(cached.status).json({
+            ...cached.body,
+            idempotent_replay: true,
+          });
+        }
+      }
+
+      const sendIdempotentJson = (status, body) => {
+        if (idempotencyCacheKey && status >= 200 && status < 300) {
+          inboxResolveIdempotency.set(idempotencyCacheKey, {
+            fingerprint: requestFingerprint,
+            status,
+            body,
+            storedAt: Date.now(),
+          });
+        }
+        return res.status(status).json(body);
+      };
+
       const action = String(req.body?.action || "").trim().toLowerCase();
       if (action === "request_approval") {
         const created = hitlApprovalGateway.createCheckpoint({
@@ -2160,7 +2233,7 @@ export async function createRuntime(opts = {}) {
           summary: `Created HITL checkpoint for '${created.checkpoint.action_type}'`,
           receiptSha256: created.receipt.receipt_sha256,
         });
-        return res.json({ ok: true, result: created });
+        return sendIdempotentJson(200, { ok: true, result: created });
       }
 
       if (action === "approve" || action === "reject") {
@@ -2188,7 +2261,7 @@ export async function createRuntime(opts = {}) {
             unifiedAuditLedger,
           })
           : null;
-        return res.json({ ok: true, result: resolved, ...(a2aAck ? { a2a_ack: a2aAck } : {}) });
+        return sendIdempotentJson(200, { ok: true, result: resolved, ...(a2aAck ? { a2a_ack: a2aAck } : {}) });
       }
 
       if (action === "resume") {
@@ -2212,7 +2285,7 @@ export async function createRuntime(opts = {}) {
           a2aMailboxQueue,
           unifiedAuditLedger,
         });
-        return res.json({ ok: true, result: resumed, ...(a2aAck ? { a2a_ack: a2aAck } : {}) });
+        return sendIdempotentJson(200, { ok: true, result: resumed, ...(a2aAck ? { a2a_ack: a2aAck } : {}) });
       }
 
       if (action === "answer_question") {
@@ -2221,7 +2294,7 @@ export async function createRuntime(opts = {}) {
           answer: req.body?.answer,
           actorId: req.body?.actor_id || "operator_dashboard",
         });
-        return res.json({ ok: true, result: answered });
+        return sendIdempotentJson(200, { ok: true, result: answered });
       }
 
       return res.status(400).json({
@@ -3000,8 +3073,56 @@ export async function startServer(opts = {}) {
   };
 }
 
+export function installGracefulShutdown(started, {
+  processRef = process,
+  timeoutMs = 10_000,
+  onExit = (code) => processRef.exit(code),
+  logger = console,
+} = {}) {
+  let shuttingDown = false;
+  let exitPromise = null;
+
+  const handleSignal = (signal) => {
+    if (shuttingDown) return exitPromise;
+    shuttingDown = true;
+    logger?.log?.(`[shutdown] Received ${signal}; draining HTTP server and closing runtime...`);
+    const forceTimer = setTimeout(() => {
+      logger?.error?.(`[shutdown] Timed out after ${timeoutMs}ms; forcing exit.`);
+      onExit(1);
+    }, Math.max(500, Number(timeoutMs) || 10_000));
+    forceTimer.unref?.();
+
+    exitPromise = Promise.resolve()
+      .then(() => started?.stop?.())
+      .then(() => {
+        clearTimeout(forceTimer);
+        onExit(0);
+      })
+      .catch((err) => {
+        clearTimeout(forceTimer);
+        logger?.error?.(`[shutdown] Graceful stop failed: ${String(err?.message || err)}`);
+        onExit(1);
+      });
+    return exitPromise;
+  };
+
+  const onSigterm = () => handleSignal("SIGTERM");
+  const onSigint = () => handleSignal("SIGINT");
+  processRef.on("SIGTERM", onSigterm);
+  processRef.on("SIGINT", onSigint);
+
+  return {
+    trigger: handleSignal,
+    detach: () => {
+      processRef.off?.("SIGTERM", onSigterm);
+      processRef.off?.("SIGINT", onSigint);
+    },
+  };
+}
+
 if (isMainModule()) {
   const started = await startServer({});
+  installGracefulShutdown(started);
   console.log(`Dizzy agent server listening on ${process.env.DIZZY_BIND_HOST ?? "127.0.0.1"}:${started.boundPort}`);
   console.log(`[health] http://127.0.0.1:${started.boundPort}/health`);
 }

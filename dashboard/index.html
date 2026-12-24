@@ -941,6 +941,26 @@
         min-height: 44px;
       }
     }
+
+    /* Numeric table columns: right-aligned tabular figures; opacity swap only (no layout travel). */
+    .numeric-col,
+    td[data-numeric],
+    th[data-numeric] {
+      text-align: right;
+      font-variant-numeric: tabular-nums;
+      transition: opacity 0.15s ease;
+    }
+
+    /* Honor OS reduced-motion setting: disable travel/transitions for instant state swaps. */
+    @media (prefers-reduced-motion: reduce) {
+      *,
+      *::before,
+      *::after {
+        transition-duration: 0.01ms !important;
+        transition-delay: 0ms !important;
+        scroll-behavior: auto !important;
+      }
+    }
   </style>
 </head>
 <body>
