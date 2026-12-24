@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
-import * as cheerio from "cheerio";
+import { parse as parseHtml } from "node-html-parser";
 
 const ROOT = process.cwd();
 
@@ -9,19 +9,20 @@ function read(relPath) {
   return fs.readFileSync(path.resolve(ROOT, relPath), "utf8");
 }
 
-function attrIssues($) {
+function attrIssues(root) {
   const issues = [];
-  $("*").each((_, el) => {
-    const attribs = el.attribs || {};
+  for (const el of root.querySelectorAll("*")) {
+    const attribs = el.attributes || {};
+    const tagName = String(el.rawTagName || el.tagName || "unknown").toLowerCase();
     for (const [name, value] of Object.entries(attribs)) {
       const attr = String(name || "").toLowerCase();
       const raw = String(value || "").trim();
-      if (attr.startsWith("on")) issues.push(`${el.tagName}[${name}]`);
+      if (attr.startsWith("on")) issues.push(`${tagName}[${name}]`);
       if ((attr === "href" || attr === "src") && /^javascript:/i.test(raw)) {
-        issues.push(`${el.tagName}[${name}] uses javascript:`);
+        issues.push(`${tagName}[${name}] uses javascript:`);
       }
     }
-  });
+  }
   return issues;
 }
 
@@ -61,30 +62,37 @@ const dashboardModule = read("lib/dashboard.mjs");
 const server = read("agent_server.mjs");
 const packageJson = JSON.parse(read("package.json"));
 
-const $ = cheerio.load(html);
-const htmlIds = new Set($("[id]").map((_, el) => $(el).attr("id")).get());
+const root = parseHtml(html);
+const htmlIds = new Set(root.querySelectorAll("[id]").map((el) => el.getAttribute("id")).filter(Boolean));
 const optionalFutureDomIds = new Map([
   ["btn-resolve-containment", "btnResolveContainment"],
 ]);
 
-const scripts = $("script").map((_, el) => ({
-  src: $(el).attr("src") || "",
-  defer: $(el).attr("defer") !== undefined,
-  inline: Boolean($(el).html()?.trim()),
-})).get();
+const scripts = root.querySelectorAll("script").map((el) => ({
+  src: el.getAttribute("src") || "",
+  defer: el.hasAttribute("defer"),
+  inline: Boolean(el.innerHTML?.trim()),
+}));
 
 assert.deepEqual(scripts, [{ src: "/assets/dashboard.js", defer: true, inline: false }]);
 assert.equal(html.includes("<script>"), false);
 assert.equal(html.includes("</script>"), true);
-assert.equal(attrIssues($).length, 0, `Unsafe dashboard attributes: ${attrIssues($).join(", ")}`);
+assert.equal(attrIssues(root).length, 0, `Unsafe dashboard attributes: ${attrIssues(root).join(", ")}`);
 
-const tabTargets = $("[data-tab-target]").map((_, el) => $(el).attr("data-tab-target")).get();
+const tabTargets = root.querySelectorAll("[data-tab-target]").map((el) => el.getAttribute("data-tab-target")).filter(Boolean);
 for (const target of tabTargets) {
   assert.equal(htmlIds.has(target), true, `Tab target is missing content panel: ${target}`);
-  const targetEl = $(`#${target}`);
-  assert.equal(targetEl.hasClass("tab-content"), true, `Tab target panel must have class 'tab-content': ${target}`);
+  const targetEl = root.querySelector(`#${target}`);
+  assert.ok(targetEl, `Tab target element not found: #${target}`);
+  assert.equal(targetEl.classList.contains("tab-content"), true, `Tab target panel must have class 'tab-content': ${target}`);
+  let nestedTabPanels = 0;
+  let cursor = targetEl.parentNode;
+  while (cursor) {
+    if (cursor.classList?.contains?.("tab-content")) nestedTabPanels += 1;
+    cursor = cursor.parentNode;
+  }
   assert.equal(
-    targetEl.parents(".tab-content").length,
+    nestedTabPanels,
     0,
     `Tab content panel #${target} must be top-level and not nested inside another .tab-content panel`
   );
