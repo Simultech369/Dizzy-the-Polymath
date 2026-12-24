@@ -2074,25 +2074,35 @@ async function loadOperatorInboxAndBudgets() {
       } else {
         inboxList.innerHTML = items.map((item) => {
           const kind = String(item.category || item.kind || "notice");
+          const workflowState = String(item.workflow_state || "open");
           const sevBadge = item.severity === "critical" || item.severity === "high" ? "badge-rose" : "badge-amber";
-          const canApprove = Boolean(item.resume_token && item.workflow_state === "waiting_for_approval");
+          const canApprove = Boolean(item.resume_token && workflowState === "waiting_for_approval");
+          const canResume = Boolean(item.resume_token && workflowState === "approved");
+          const replayCorrelationId = String(item.inspect_correlation_id || item.correlation_id || "").trim();
+          const stateBadgeTone = workflowState === "approved" ? "badge-emerald" : workflowState === "waiting_for_approval" ? "badge-amber" : "badge-primary";
           return `
-            <div class="doc-item">
+            <div class="doc-item" data-workflow-state="${escapeHtml(workflowState)}">
               <div class="doc-header">
                 <span class="doc-path">${escapeHtml(item.title || kind)}</span>
-                <span class="badge ${sevBadge}">${escapeHtml(kind)}</span>
+                <span style="display: inline-flex; gap: 0.35rem; align-items: center;">
+                  <span class="badge ${stateBadgeTone}">${escapeHtml(workflowState)}</span>
+                  <span class="badge ${sevBadge}">${escapeHtml(kind)}</span>
+                </span>
               </div>
               <div style="color: var(--text-main); font-size: 0.88rem; margin-bottom: 0.5rem;">
-                ${escapeHtml(item.summary || item.why_blocked || "Action requires operator review.")}
+                ${escapeHtml(item.summary || item.recommended_action || item.why_blocked || "Action requires operator review.")}
               </div>
               ${item.why_blocked ? `<div style="font-size: 0.8rem; color: var(--amber); margin-bottom: 0.5rem;">Why blocked: ${escapeHtml(item.why_blocked)}</div>` : ""}
-              <div style="display: flex; gap: 0.5rem; flex-wrap: wrap;">
+              <div style="display: flex; gap: 0.5rem; flex-wrap: wrap; align-items: center;">
                 ${canApprove ? `
-                  <button class="btn btn-success btn-small" type="button" data-inbox-approve="${escapeHtml(item.resume_token)}">Approve</button>
-                  <button class="btn btn-danger btn-small" type="button" data-inbox-reject="${escapeHtml(item.resume_token)}">Reject</button>
+                  <button class="btn btn-success btn-small" type="button" data-inbox-approve="${escapeHtml(item.resume_token)}" data-inbox-run-id="${escapeHtml(replayCorrelationId)}">Approve Checkpoint</button>
+                  <button class="btn btn-danger btn-small" type="button" data-inbox-reject-stage="${escapeHtml(item.resume_token)}" data-inbox-run-id="${escapeHtml(replayCorrelationId)}">Reject Checkpoint</button>
                 ` : ""}
-                ${item.correlation_id ? `
-                  <button class="btn btn-secondary btn-small" type="button" data-inbox-replay="${escapeHtml(item.correlation_id)}">Inspect Chain</button>
+                ${canResume ? `
+                  <button class="btn btn-primary btn-small" type="button" data-inbox-resume="${escapeHtml(item.resume_token)}" data-inbox-run-id="${escapeHtml(replayCorrelationId)}">Resume Approved Run</button>
+                ` : ""}
+                ${replayCorrelationId ? `
+                  <button class="btn btn-secondary btn-small" type="button" data-inbox-replay="${escapeHtml(replayCorrelationId)}">Inspect Chain</button>
                 ` : ""}
               </div>
             </div>
@@ -2175,22 +2185,58 @@ async function loadOperatorInboxAndBudgets() {
   }
 }
 
-async function resolveOperatorInboxAction(action, resumeToken, button) {
-  if (!resumeToken) return;
-  setButtonBusy(button, action === "approve" ? "Approving..." : "Rejecting...");
+function buildClientIdempotencyKey(action, token) {
+  const tokenHint = String(token || "").replace(/[^A-Za-z0-9_-]/g, "").slice(-12) || "op";
+  const rand = typeof crypto !== "undefined" && typeof crypto.randomUUID === "function"
+    ? crypto.randomUUID().replace(/-/g, "").slice(0, 12)
+    : String(Date.now());
+  return `inbox_${String(action || "act")}_${tokenHint}_${rand}`.slice(0, 128);
+}
+
+async function resolveOperatorInboxAction(action, resumeToken, button, runId = "") {
+  if (!resumeToken || button?.disabled) return;
+  const busyLabels = {
+    approve: "Approving...",
+    reject: "Rejecting...",
+    resume: "Resuming...",
+  };
+  const doneLabels = {
+    approve: "approved (ready to resume)",
+    reject: "rejected and closed",
+    resume: "resumed and acknowledged",
+  };
+  const idempotencyKey = button?.dataset?.idempotencyKey || buildClientIdempotencyKey(action, resumeToken);
+  if (button) button.dataset.idempotencyKey = idempotencyKey;
+
+  setButtonBusy(button, busyLabels[action] || "Working...");
+  // Honest async: if the server takes >400ms, announce pending rather than faking instant finality.
+  const slowTimer = setTimeout(() => {
+    announceOperatorStatus(`Waiting for server confirmation on ${action}...`);
+  }, 400);
+
   try {
+    const payload = {
+      action,
+      resume_token: resumeToken,
+      approver_id: "operator_dashboard",
+      actor_id: "operator_dashboard",
+    };
+    if (runId) payload.run_id = runId;
+
     await fetchJson("/api/operator/inbox/resolve", {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        action,
-        resume_token: resumeToken,
-        approver_id: "operator_dashboard",
-      }),
+      headers: {
+        "Content-Type": "application/json",
+        "Idempotency-Key": idempotencyKey,
+      },
+      body: JSON.stringify(payload),
     });
-    announceOperatorStatus(`Checkpoint ${action === "approve" ? "approved" : "rejected"} and recorded.`);
+    clearTimeout(slowTimer);
+    announceOperatorStatus(`Checkpoint ${doneLabels[action] || "updated"} by server.`);
     await loadOperatorInboxAndBudgets();
   } catch (err) {
+    clearTimeout(slowTimer);
+    if (button) delete button.dataset.idempotencyKey;
     resetButton(button);
     announceOperatorStatus(`Inbox action failed: ${formatFetchError(err)}`);
   }
@@ -2214,8 +2260,11 @@ async function runAuditReplay(explicitCorrelationId = null) {
     const querySuffix = correlationId ? `?correlation_id=${encodeURIComponent(correlationId)}` : "";
     const data = await fetchJson(`/api/operator/audit-replay${querySuffix}`);
     const replay = data?.replay || {};
-    const events = Array.isArray(replay.events) ? replay.events : [];
-    const chainOk = replay.chain_integrity?.ok !== false;
+    const events = Array.isArray(replay.steps)
+      ? replay.steps
+      : (Array.isArray(replay.events) ? replay.events : []);
+    const chainOk = replay.chain_verified === true
+      || (replay.chain_verified === undefined && replay.chain_integrity?.ok !== false);
 
     if (!events.length) {
       resultsEl.innerHTML = summaryCard({
@@ -2323,12 +2372,53 @@ function initOperatorCenterControls() {
     inboxList.addEventListener("click", (ev) => {
       const approveBtn = ev.target.closest("[data-inbox-approve]");
       if (approveBtn) {
-        resolveOperatorInboxAction("approve", approveBtn.dataset.inboxApprove, approveBtn);
+        resolveOperatorInboxAction("approve", approveBtn.dataset.inboxApprove, approveBtn, approveBtn.dataset.inboxRunId || "");
         return;
       }
-      const rejectBtn = ev.target.closest("[data-inbox-reject]");
-      if (rejectBtn) {
-        resolveOperatorInboxAction("reject", rejectBtn.dataset.inboxReject, rejectBtn);
+      const resumeBtn = ev.target.closest("[data-inbox-resume]");
+      if (resumeBtn) {
+        resolveOperatorInboxAction("resume", resumeBtn.dataset.inboxResume, resumeBtn, resumeBtn.dataset.inboxRunId || "");
+        return;
+      }
+      const rejectStageBtn = ev.target.closest("[data-inbox-reject-stage]");
+      if (rejectStageBtn) {
+        const token = rejectStageBtn.dataset.inboxRejectStage;
+        const runId = rejectStageBtn.dataset.inboxRunId || "";
+        const parent = rejectStageBtn.parentElement;
+        if (parent && !parent.querySelector("[data-inbox-reject-confirm]")) {
+          rejectStageBtn.style.display = "none";
+          const confirmBtn = document.createElement("button");
+          confirmBtn.type = "button";
+          confirmBtn.className = "btn btn-danger btn-small";
+          confirmBtn.dataset.inboxRejectConfirm = token;
+          confirmBtn.dataset.inboxRunId = runId;
+          confirmBtn.textContent = "Confirm Reject";
+          const cancelBtn = document.createElement("button");
+          cancelBtn.type = "button";
+          cancelBtn.className = "btn btn-secondary btn-small";
+          cancelBtn.dataset.inboxRejectCancel = "1";
+          cancelBtn.textContent = "Cancel";
+          parent.insertBefore(confirmBtn, rejectStageBtn.nextSibling);
+          parent.insertBefore(cancelBtn, confirmBtn.nextSibling);
+          announceOperatorStatus("Confirm rejection to permanently close this checkpoint, or cancel.");
+        }
+        return;
+      }
+      const rejectCancelBtn = ev.target.closest("[data-inbox-reject-cancel]");
+      if (rejectCancelBtn) {
+        const parent = rejectCancelBtn.parentElement;
+        if (parent) {
+          parent.querySelector("[data-inbox-reject-confirm]")?.remove();
+          rejectCancelBtn.remove();
+          const stageBtn = parent.querySelector("[data-inbox-reject-stage]");
+          if (stageBtn) stageBtn.style.display = "";
+          announceOperatorStatus("Rejection cancelled.");
+        }
+        return;
+      }
+      const rejectConfirmBtn = ev.target.closest("[data-inbox-reject-confirm]");
+      if (rejectConfirmBtn) {
+        resolveOperatorInboxAction("reject", rejectConfirmBtn.dataset.inboxRejectConfirm, rejectConfirmBtn, rejectConfirmBtn.dataset.inboxRunId || "");
         return;
       }
       const replayTarget = ev.target.closest("[data-inbox-replay]");

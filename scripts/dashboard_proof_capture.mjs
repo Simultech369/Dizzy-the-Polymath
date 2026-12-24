@@ -164,8 +164,13 @@ export async function captureDashboardProof({
     assert(dashHtml.includes('id="operator-inbox-list"'), "Dashboard must include the live Operator Inbox list");
     assert(dashHtml.includes('id="budget-status-badge"'), "Dashboard must include the budget status badge");
     assert(dashHtml.includes('aria-live="polite"'), "Dashboard must announce status updates via aria-live");
+    assert(dashHtml.includes("@media (prefers-reduced-motion: reduce)"), "Dashboard CSS must honor prefers-reduced-motion");
+    assert(dashHtml.includes("font-variant-numeric: tabular-nums"), "Dashboard CSS must enforce tabular numeric alignment");
     assert(dashJs.includes('fetchJson("/api/operator/inbox")'), "Dashboard JS must wire /api/operator/inbox");
     assert(dashJs.includes('fetchJson("/api/operator/budget-status")'), "Dashboard JS must wire /api/operator/budget-status");
+    assert(dashJs.includes("Idempotency-Key"), "Dashboard JS must attach Idempotency-Key on inbox mutations");
+    assert(dashJs.includes("inspect_correlation_id"), "Dashboard JS must read inspect_correlation_id for Inbox replay links");
+    assert(dashJs.includes("replay.steps") && dashJs.includes("replay.chain_verified"), "Dashboard JS must read replay.steps and replay.chain_verified");
 
     // 7. Structural Topology Hashing & Deterministic Snapshot
     const htmlHash = sha256Hex(dashHtml);
@@ -191,6 +196,9 @@ export async function captureDashboardProof({
         neutral_defaults_verified: true,
         simulation_action_labels_verified: true,
         aria_live_verified: true,
+        reduced_motion_verified: true,
+        idempotency_key_wired: true,
+        audit_replay_wired: true,
         unauthenticated_isolation_verified: true,
         unauthenticated_probe_status: isolationProbes,
       },

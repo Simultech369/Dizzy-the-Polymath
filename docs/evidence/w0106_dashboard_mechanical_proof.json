@@ -4,9 +4,9 @@
   "status": "VERIFIED_MECHANICAL_PROOF",
   "evidence_scope": "Deterministic local HTTP, session-cookie, DOM-structure, anti-slop, and Operator Inbox/Budget API contract proof (zero headless-browser dependencies; visual pixel screenshots remain offline operator-captured evidence).",
   "assets": {
-    "html_sha256": "A0AA4E62952889108268BBEB30E53AE42474DAF8D559F59A505660552F4601BD",
-    "js_sha256": "B12B41B380D47A3F3178293DA6B27B196F72879C16BC01CA0E102F83FF5BD51A",
-    "combined_surface_digest": "31E49F55C937ED1451B1626CCEB909A0AECE51E85924A4DE325A8086F18D4961"
+    "html_sha256": "F6A475ED3CCD02554B4F094B6E3B0367048B67E1A6FC1416F255A823B54CDA0B",
+    "js_sha256": "6FF4D85BF7194200F2A331CA50F4E2B777E96410A43567F898AC0C317062482E",
+    "combined_surface_digest": "CFE03012D98FE1E209F984E523FEA5613DBA22719442A734D77A104B4E1A8788"
   },
   "anti_slop": {
     "banned_terms_checked": 11,
@@ -17,6 +17,9 @@
     "neutral_defaults_verified": true,
     "simulation_action_labels_verified": true,
     "aria_live_verified": true,
+    "reduced_motion_verified": true,
+    "idempotency_key_wired": true,
+    "audit_replay_wired": true,
     "unauthenticated_isolation_verified": true,
     "unauthenticated_probe_status": {
       "/dashboard": 401,
