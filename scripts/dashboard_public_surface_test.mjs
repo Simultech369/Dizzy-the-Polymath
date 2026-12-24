@@ -362,6 +362,61 @@ async function run() {
     assert.equal(cookieSelectionBody.router_receipt?.selection?.requested_seat_id, "unknown");
     assert.equal(cookieSelectionBody.router_receipt?.selection?.requested_harness_id, "native_chat");
 
+    const cookieBrowserChatPayload = await fetch(`${base}/dispatch/incoming`, {
+      method: "POST",
+      headers: {
+        ...headers,
+        "content-type": "application/json",
+        origin: base,
+      },
+      body: JSON.stringify({
+        channel: "dashboard_chat",
+        text: "hi from dashboard chat",
+        provenance_requested: false,
+        runtime_context: {
+          conversation_key: "dashboard_chat_1727000000000_smoke",
+          provenance_enabled: false,
+        },
+        selection: { seat_id: "unknown", harness_id: "native_chat" },
+      }),
+    });
+    assertStatus(cookieBrowserChatPayload, 200, "dashboard cookie chat with boolean provenance flags");
+
+    const cookieInvalidProvenanceType = await fetch(`${base}/dispatch/incoming`, {
+      method: "POST",
+      headers: {
+        ...headers,
+        "content-type": "application/json",
+        origin: base,
+      },
+      body: JSON.stringify({
+        channel: "dashboard_chat",
+        text: "invalid provenance flag type",
+        provenance_requested: "true",
+      }),
+    });
+    assertStatus(cookieInvalidProvenanceType, 403, "dashboard cookie chat rejects non-boolean provenance_requested");
+    assert.equal((await cookieInvalidProvenanceType.json()).code, "DASHBOARD_CHAT_SCOPE_REQUIRED");
+
+    const cookieInvalidRuntimeProvenance = await fetch(`${base}/dispatch/incoming`, {
+      method: "POST",
+      headers: {
+        ...headers,
+        "content-type": "application/json",
+        origin: base,
+      },
+      body: JSON.stringify({
+        channel: "dashboard_chat",
+        text: "invalid runtime provenance flag type",
+        runtime_context: {
+          conversation_key: "dashboard_chat_1727000000000_smoke",
+          provenance_enabled: "yes",
+        },
+      }),
+    });
+    assertStatus(cookieInvalidRuntimeProvenance, 403, "dashboard cookie chat rejects non-boolean provenance_enabled");
+    assert.equal((await cookieInvalidRuntimeProvenance.json()).code, "DASHBOARD_CHAT_SCOPE_REQUIRED");
+
     const cookieForeignConversation = await fetch(`${base}/dispatch/incoming`, {
       method: "POST",
       headers: {

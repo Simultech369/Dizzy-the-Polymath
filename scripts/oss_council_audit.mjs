@@ -297,6 +297,7 @@ async function runAudit() {
     "scripts/shutdown_and_inbox_idempotency_test.mjs",
     "lib/ollama_weight_integrity.mjs",
     "scripts/ollama_weight_integrity_test.mjs",
+    "scripts/demo_a2a_council_sandbox.mjs",
   ];
 
   let syntaxFailed = false;
