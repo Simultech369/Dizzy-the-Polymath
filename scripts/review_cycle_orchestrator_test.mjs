@@ -24,8 +24,8 @@ assert.equal(RUNTIME_AUTONOMY_BOUNDARY.denied_authority.includes("model_vote_as_
 
 const packageJson = JSON.parse(fs.readFileSync("package.json", "utf8"));
 const roster = getReviewerRoster();
-assert.equal(roster.length, 40, "Review roster must cover the 40 W-0066 router roles");
-assert.equal(new Set(roster.map((role) => role.role_key)).size, 40, "Reviewer role keys must be unique");
+assert.equal(roster.length, 41, "Review roster must cover the 41 router roles");
+assert.equal(new Set(roster.map((role) => role.role_key)).size, 41, "Reviewer role keys must be unique");
 
 assert.deepEqual(
   inferReviewDomains([
@@ -76,7 +76,7 @@ const plan = buildReviewCyclePlan({
 assert.equal(plan.schema_version, "dizzy.review_cycle_plan.v1");
 assert.equal(plan.candidate_id, "w0068-fixture");
 assert.equal(plan.blast_radius, "high");
-assert.equal(plan.available_reviewers, 40);
+assert.equal(plan.available_reviewers, 41);
 assert.equal(plan.autonomy_boundary.meaning, "bounded_local_orchestration");
 assert.equal(plan.reviewer_assignments.length, 14);
 assert.equal(plan.reviewer_assignments.some((role) => role.role_key === "adversarial_critic"), true);

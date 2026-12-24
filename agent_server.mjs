@@ -1599,6 +1599,7 @@ export async function createRuntime(opts = {}) {
         skipped_reason: review?.skipped_reason || "",
         error: review?.error || "",
         target: review?.target || null,
+        ...(review?.weight_integrity ? { weight_integrity: review.weight_integrity } : {}),
         receipt,
       });
     } catch (error) {

@@ -42,7 +42,7 @@ assert.strictEqual(Object.keys(divisions).length, 8, "Router roster must expose 
 assert.strictEqual(divisions, EIGHT_DIVISIONS_ROSTER, "getAllDivisions must return the canonical roster");
 
 const roles = getAllRoles();
-assert.strictEqual(Object.keys(roles).length, 40, "Router roster currently contains 40 roles");
+assert.strictEqual(Object.keys(roles).length, 41, "Router roster currently contains 41 roles");
 
 const r1 = resolveDivisionModelRoute("liquid_dynamics_critic");
 assert.strictEqual(r1.ok, true);
@@ -51,11 +51,11 @@ assert.strictEqual(r1.primary_model, "liquid-ai/lfm-40b");
 
 const r2 = resolveDivisionModelRoute("program_synthesis_specialist");
 assert.strictEqual(r2.division_key, "DIV_II");
-assert.strictEqual(r2.primary_model, "poolside/laguna");
+assert.strictEqual(r2.primary_model, "poolside/laguna-s-2.1");
 
 const r3 = resolveDivisionModelRoute("adversarial_critic");
 assert.strictEqual(r3.division_key, "DIV_III");
-assert.strictEqual(r3.primary_model, "x-ai/grok-2");
+assert.strictEqual(r3.primary_model, "x-ai/grok-3");
 
 const r4 = resolveDivisionModelRoute("chain_of_thought_critic");
 assert.strictEqual(r4.division_key, "DIV_IV");
@@ -63,7 +63,7 @@ assert.strictEqual(r4.primary_model, "deepseek-r1");
 
 const r5 = resolveDivisionModelRoute("systems_architect");
 assert.strictEqual(r5.division_key, "DIV_VI");
-assert.strictEqual(r5.primary_model, "claude-3-7-sonnet");
+assert.strictEqual(r5.primary_model, "claude-sonnet-4");
 
 const r6 = resolveDivisionModelRoute("gemma3_local");
 assert.strictEqual(r6.division_key, "DIV_VII");
@@ -165,13 +165,26 @@ const llamaAuditOption = selectionOptions.find((option) => option.seat_id === "l
 assert.ok(llamaAuditOption, "llama audit local seat should be selectable");
 assert.strictEqual(llamaAuditOption.model_id, "llama-audit:latest");
 assert.strictEqual(llamaAuditOption.enabled, true);
+const glm4Option = selectionOptions.find((option) => option.seat_id === "glm4_local");
+assert.ok(glm4Option, "glm4 local seat should be selectable");
+assert.strictEqual(glm4Option.model_id, "glm4:latest");
+assert.strictEqual(glm4Option.enabled, true);
+assert.strictEqual(glm4Option.license_class, "permissive_mit_apache");
+for (const option of selectionOptions) {
+  assert.ok(
+    ["permissive_mit_apache", "custom_community", "proprietary_api"].includes(option.license_class),
+    `Expected explicit license_class for seat ${option.seat_id}, got ${option.license_class}`,
+  );
+  assert.ok(String(option.license_note || "").length > 0, `Expected license_note for seat ${option.seat_id}`);
+}
 
 const reviewOptions = getCouncilReviewSelectionOptions();
-assert.ok(reviewOptions.length >= 4, "local review harness should expose configured local review seats");
+assert.ok(reviewOptions.length >= 5, "local review harness should expose configured local review seats including glm4_local");
 const qwenReviewOption = reviewOptions.find((option) => option.seat_id === "qwen_local");
 assert.ok(qwenReviewOption, "qwen local seat should be selectable for bounded JSON review");
 assert.strictEqual(qwenReviewOption.harness_id, "dizzy_json_review");
 assert.strictEqual(qwenReviewOption.authority, "advisory_supplied_evidence_review_only");
+assert.ok(reviewOptions.some((option) => option.seat_id === "glm4_local"), "glm4 should be available as a local review seat");
 assert.ok(reviewOptions.some((option) => option.seat_id === "mistral_local"), "mistral should be available as a review comparison seat");
 assert.ok(reviewOptions.some((option) => option.seat_id === "gemma3_local"), "gemma should be available as a review sanity seat");
 assert.ok(reviewOptions.some((option) => option.seat_id === "llama_audit_local"), "llama audit should be available as a risk review seat");

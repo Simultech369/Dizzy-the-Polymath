@@ -156,7 +156,7 @@ const localFallbackPacket = buildModelReviewPackets(plan, {
 }).find((packet) => packet.reviewer.role_key === "systems_architect");
 assert.equal(localFallbackPacket.target.executable, true);
 assert.equal(localFallbackPacket.target.model, "gemma3:4b");
-assert.equal(localFallbackPacket.target.original_model, "claude-3-7-sonnet");
+assert.equal(localFallbackPacket.target.original_model, "claude-sonnet-4");
 assert.equal(localFallbackPacket.target.selected_reason, "local_free_fallback");
 assert.equal(localFallbackPacket.target.model_profile.review_usable, true);
 

@@ -40,10 +40,10 @@ const report = buildReviewCoverageReport({
 
 assert.equal(report.schema_version, "dizzy.review_cycle_coverage.v1");
 assert.equal(report.authority, "coverage_informs_rotation_only");
-assert.equal(report.reviewers.total, 40);
+assert.equal(report.reviewers.total, 41);
 assert.equal(report.reviewers.attempted, 3);
 assert.equal(report.reviewers.touched, 2);
-assert.equal(report.reviewers.untouched, 38);
+assert.equal(report.reviewers.untouched, 39);
 assert.equal(report.reviewers.availability_recheck[0].role_key, "gemma3_local");
 assert.equal(report.reviewers.availability_recheck[0].runs, 0);
 assert.equal(report.reviewers.availability_recheck[0].last_likely_root_cause, "local_backend_unreachable");

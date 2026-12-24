@@ -6,6 +6,7 @@ import { fileURLToPath } from "url";
 import {
   buildOllamaPinDocument,
   normalizeSha256Digest,
+  scanLocalOllamaManifests,
   verifyOllamaModelIntegrity,
 } from "../lib/ollama_weight_integrity.mjs";
 
@@ -15,6 +16,7 @@ const DIRECT_RUN_PATH = process.argv[1] ? path.resolve(process.argv[1]) : "";
 const LOCAL_REVIEWER_PROBES = Object.freeze([
   { role_key: "gemma3_local", model: "gemma3:4b" },
   { role_key: "qwen_local", model: "qwen2.5-coder:7b" },
+  { role_key: "glm4_local", model: "glm4:latest" },
   { role_key: "r1_local", model: "deepseek-r1:7b" },
   { role_key: "mistral_local", model: "mistral:latest" },
   { role_key: "local_security_auditor", model: "llama-audit:latest" },
@@ -336,8 +338,46 @@ async function main() {
   const pinMode = argValue(args, "--pin-mode", process.env.DIZZY_OLLAMA_PIN_MODE || (pinsPath ? "enforced" : "pin_if_present"));
   const verifyBlobContent = boolArg(args, "--verify-blobs");
   const exportPinsPath = argValue(args, "--export-pins", "");
+  const offlineExportPinsPath = argValue(args, "--offline-export-pins", "");
   const targets = parseModelTargets(args);
   const { apiOrigin, compatBaseUrl } = parseBaseUrl(baseUrl);
+
+  if (offlineExportPinsPath) {
+    const scanned = await scanLocalOllamaManifests({ modelsDir, verifyBlobContent });
+    const pinDoc = buildOllamaPinDocument(scanned);
+    const absPinsPath = writeJson(offlineExportPinsPath, pinDoc);
+    const verified = [];
+    for (const item of scanned) {
+      const check = await verifyOllamaModelIntegrity({
+        model: item.name,
+        pinsPath: absPinsPath,
+        pinMode: "enforced",
+        modelsDir,
+        verifyBlobContent,
+        fetchTags: null,
+      });
+      verified.push({
+        model: item.name,
+        status: check.status,
+        format: check.format,
+        safe_format: check.safe_format,
+        size_gb: item.size_gb,
+        observed_digest: check.observed_digest,
+      });
+    }
+    console.log(JSON.stringify({
+      schema_version: "dizzy.ollama_offline_pin_export.v1",
+      created_at: nowIso(),
+      models_dir: modelsDir,
+      exported_pins_path: absPinsPath,
+      pinfile_sha256: pinDoc.pinfile_sha256,
+      pinned_count: Object.keys(pinDoc.models).length,
+      verified,
+      authority: pinDoc.authority,
+      backdoor_free_claim: false,
+    }, null, 2));
+    return;
+  }
 
   let serverProcess = null;
   let receiptPath = "";
