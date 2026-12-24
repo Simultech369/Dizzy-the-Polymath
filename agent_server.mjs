@@ -14,7 +14,12 @@ import { assertRuntimeSafetyConfig, getRuntimeSafetyConfig, isLoopbackHost } fro
 import { durableAppendJsonl, redactSecretMaterial } from "./lib/durable_write_policy.mjs";
 import { securityHeaders } from "./lib/security_headers.mjs";
 import { a2aBoundaryGuard, validateA2ASecret, Ed25519TrustStore, sanitizePromptInjection } from "./lib/a2a_boundary_guard.mjs";
-import { A2AMailboxQueue, A2A_MESSAGE_SCHEMA, A2A_SIGNED_ENVELOPE_SCHEMA } from "./lib/a2a_mailbox_bridge.mjs";
+import {
+  A2AMailboxQueue,
+  A2A_MESSAGE_SCHEMA,
+  A2A_SIGNED_ENVELOPE_SCHEMA,
+  verifyA2AMessageEnvelope,
+} from "./lib/a2a_mailbox_bridge.mjs";
 import { buildCouncilBridgeStatus } from "./lib/council_bridge_status.mjs";
 import { inspectTrajectoryLedger } from "./lib/trajectories.mjs";
 import {
@@ -2026,6 +2031,46 @@ export async function createRuntime(opts = {}) {
 
       if (isMessage && !isEnvelope) {
         return res.status(400).json({ ok: false, error: "Signed A2A envelope required for mailbox admission" });
+      }
+
+      // Durable idempotency tombstone across restarts & post-ACK retries:
+      // once a message_id has already been checkpointed or finalized in HitlApprovalGateway,
+      // reject re-admission into the ephemeral mailbox while still allowing orphaned 'running'
+      // (checkpoint_id === null) runs to recover cleanly through dispatch-next.
+      const incomingMessageId = String(req.body?.message_id || req.body?.message?.message_id || "").trim();
+      const existingHitlRun = incomingMessageId ? hitlApprovalGateway.getRun(incomingMessageId) : null;
+      if (existingHitlRun && (existingHitlRun.checkpoint_id || existingHitlRun.workflow_state !== "running")) {
+        const verification = verifyA2AMessageEnvelope(req.body, {
+          trustStore: a2aMailboxQueue.trustStore,
+          secretKey: a2aMailboxQueue.secretKey,
+          allowedAlgorithms: a2aMailboxQueue.allowedAlgorithms,
+          maxClockSkewMs: a2aMailboxQueue.maxClockSkewMs,
+          seenNonces: a2aMailboxQueue.seenNonces,
+        });
+        if (!verification.ok) {
+          return res.status(400).json({ ok: false, error: `A2A envelope verification failed: ${verification.reason}` });
+        }
+        unifiedAuditLedger.append({
+          surface: "a2a_mailbox",
+          eventType: "A2A_ENVELOPE_DEDUPLICATED",
+          correlationId: incomingMessageId,
+          workflowState: existingHitlRun.workflow_state,
+          status: "deduplicated",
+          summary: `Deduplicated retried A2A message '${incomingMessageId}' already in HITL state '${existingHitlRun.workflow_state}'`,
+        });
+        return res.json({
+          ok: true,
+          deduplicated: true,
+          reason: "already_handed_off_to_hitl",
+          receipt: {
+            schema_version: "dizzy.a2a_mailbox_receipt.v1",
+            action: "DEDUPLICATED",
+            message_id: incomingMessageId,
+            checkpoint_id: existingHitlRun.checkpoint_id || null,
+            workflow_state: existingHitlRun.workflow_state,
+            timestamp: new Date().toISOString(),
+          },
+        });
       }
 
       try {

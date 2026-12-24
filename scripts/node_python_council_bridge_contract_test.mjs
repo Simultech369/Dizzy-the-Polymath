@@ -97,7 +97,11 @@ for (const fixture of fixtures.negative_request_cases) {
 
 const responseResult = validateBridgeResponse(fixtures.valid_bridge_response, validRequest);
 assert.equal(responseResult.ok, true, JSON.stringify(responseResult.errors, null, 2));
-console.log("  [PASS] valid sidecar response remains rehearsal-only");
+for (const nativeLane of ["DEBUGGER", "TEST_WRITER", "INTEGRATOR", "SECURITY_REVIEWER", "BOUNTY_SCOUT"]) {
+  const laneResp = validateBridgeResponse({ ...fixtures.valid_bridge_response, assigned_lane: nativeLane }, validRequest);
+  assert.equal(laneResp.ok, true, `Expected lane '${nativeLane}' to remain valid: ${JSON.stringify(laneResp.errors)}`);
+}
+console.log("  [PASS] valid sidecar response remains rehearsal-only (native AgentTaskRouter lanes + BOUNTY_SCOUT compat)");
 
 const unsafeResponse = {
   ...fixtures.valid_bridge_response,
