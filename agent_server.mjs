@@ -974,14 +974,19 @@ export async function createRuntime(opts = {}) {
       const body = req.body && typeof req.body === "object" ? req.body : {};
       const channel = String(body.channel ?? "").trim();
       const text = String(body.text ?? "").trim();
-      const allowedKeys = new Set(["channel", "text", "selection", "model_selection", "runtime_context"]);
+      const allowedKeys = new Set(["channel", "text", "selection", "model_selection", "runtime_context", "provenance_requested"]);
       const bodyKeysAllowed = Object.keys(body).every((key) => allowedKeys.has(key));
+      const provenanceRequestedValid = !Object.prototype.hasOwnProperty.call(body, "provenance_requested")
+        || typeof body.provenance_requested === "boolean";
       const runtimeContext = body.runtime_context && typeof body.runtime_context === "object" && !Array.isArray(body.runtime_context)
         ? body.runtime_context
         : {};
-      const runtimeContextKeysAllowed = Object.keys(runtimeContext).every((key) => key === "conversation_key");
+      const allowedRuntimeContextKeys = new Set(["conversation_key", "provenance_enabled"]);
+      const runtimeContextKeysAllowed = Object.keys(runtimeContext).every((key) => allowedRuntimeContextKeys.has(key));
       const runtimeContextConversationAllowed = !Object.prototype.hasOwnProperty.call(runtimeContext, "conversation_key")
         || isDashboardConversationKey(runtimeContext.conversation_key);
+      const runtimeContextProvenanceValid = !Object.prototype.hasOwnProperty.call(runtimeContext, "provenance_enabled")
+        || typeof runtimeContext.provenance_enabled === "boolean";
       if (
         req.path === "/dispatch/incoming"
         && isDashboardSameOriginMutation(req)
@@ -990,8 +995,10 @@ export async function createRuntime(opts = {}) {
         && !text.toLowerCase().startsWith("tool:")
         && !isMutationCommandText(text)
         && bodyKeysAllowed
+        && provenanceRequestedValid
         && runtimeContextKeysAllowed
         && runtimeContextConversationAllowed
+        && runtimeContextProvenanceValid
       ) {
         return next();
       }

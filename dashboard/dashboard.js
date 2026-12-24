@@ -2253,6 +2253,20 @@ async function runAuditReplay(explicitCorrelationId = null) {
     : String(input?.value || "").trim();
   if (input && explicitCorrelationId !== null) {
     input.value = correlationId;
+    const replayPanel = resultsEl.closest(".console-panel") || resultsEl;
+    if (typeof replayPanel.scrollIntoView === "function") {
+      const reducedMotion = Boolean(
+        window.matchMedia && window.matchMedia("(prefers-reduced-motion: reduce)").matches
+      );
+      replayPanel.scrollIntoView({ behavior: reducedMotion ? "auto" : "smooth", block: "nearest" });
+    }
+    if (typeof input.focus === "function") {
+      try {
+        input.focus({ preventScroll: true });
+      } catch {
+        // Ignore focus errors in non-interactive environments.
+      }
+    }
   }
 
   setButtonBusy(btn, "Inspecting...");
