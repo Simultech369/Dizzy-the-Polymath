@@ -32,7 +32,7 @@ npm run test:a2a-council-live-hitl
 
 ## 3. Seven-Event Unified Audit Replay Trace
 
-Querying `GET /api/operator/audit-replay?correlation_id=<a2a_message_id>` after approval and resume returns the following verified hash-linked sequence (`dizzy.unified_audit_replay.v1`, `chain_valid: true`):
+Querying `GET /api/operator/audit-replay?correlation_id=<a2a_message_id>` after approval and resume returns the following verified hash-linked sequence (`dizzy.unified_audit_replay.v1`, `chain_verified: true`):
 
 | Step | Surface | Event Type | Workflow / Status | Evidence Bound |
 | :--- | :--- | :--- | :--- | :--- |
