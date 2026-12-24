@@ -91,7 +91,7 @@ function main() {
     "`redis` npm package",
     "`express` npm package",
     "`ethers` npm package",
-    "`cheerio` npm package",
+    "`node-html-parser` npm package",
     "Redis-compatible server",
     "SQLite operational sidecar",
     "Telegram Bot API",
@@ -105,7 +105,7 @@ function main() {
     requireText("DEPENDENCY_GOVERNANCE.md", governance, impact, issues);
   }
 
-  for (const dep of ["redis", "express", "ethers", "cheerio"]) {
+  for (const dep of ["redis", "express", "ethers", "node-html-parser"]) {
     requireText("package.json", packageJsonText, `"${dep}"`, issues);
     requireText("package-lock.json", lockfile, `"node_modules/${dep}"`, issues);
   }
