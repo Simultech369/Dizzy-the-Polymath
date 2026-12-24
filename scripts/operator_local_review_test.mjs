@@ -1,5 +1,8 @@
 import assert from "node:assert/strict";
 import crypto from "node:crypto";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
 
 import { startServer } from "../agent_server.mjs";
 
@@ -31,6 +34,7 @@ async function jsonPost(base, body, headers = {}) {
 
 let executorMode = "success";
 const executorCalls = [];
+const tempRuntimeDir = fs.mkdtempSync(path.join(os.tmpdir(), "dizzy-local-review-test-"));
 const runtime = await startServer({
   port: 0,
   bindHost: "127.0.0.1",
@@ -38,6 +42,8 @@ const runtime = await startServer({
   authToken: TOKEN,
   publicSurfaceMode: "closed",
   redisUrl: "",
+  auditLedgerPath: path.join(tempRuntimeDir, "unified_audit_ledger.jsonl"),
+  hitlLedgerDir: path.join(tempRuntimeDir, "hitl"),
   localReviewExecutor: async (input) => {
     executorCalls.push(input);
     if (executorMode === "skipped") {
@@ -248,8 +254,40 @@ try {
     assert.equal(json.receipt.omitted_chars, "small diff".length);
     assert.equal(json.receipt.omitted_reason, "not_reviewed_backend_failed");
   }
+
+  {
+    executorMode = "success";
+    const linkedCorrelationId = "a2a_corr_local_review_linkage_001";
+    const suppliedText = "diff --git a/docs/walkthrough.md b/docs/walkthrough.md\n-chain_valid\n+chain_verified";
+    const { response, json } = await jsonPost(base, {
+      selection: { seat_id: "qwen_local", harness_id: "dizzy_json_review" },
+      correlation_id: linkedCorrelationId,
+      subject: "linked advisory review",
+      supplied_text: suppliedText,
+    });
+    assertStatus(response, 200, "correlated local review submitted");
+    assert.equal(json.correlation_id, linkedCorrelationId);
+    assert.match(json.audit_entry_hash, /^[a-f0-9]{64}$/);
+    assert.equal(executorCalls.at(-1).timeoutMs, 180000, "default cold-load timeout should provide 180s headroom");
+
+    const replayRes = await fetch(
+      `${base}/api/operator/audit-replay?correlation_id=${encodeURIComponent(linkedCorrelationId)}`,
+      { headers: { authorization: `Bearer ${TOKEN}` } }
+    );
+    assertStatus(replayRes, 200, "audit replay for linked local review");
+    const replayJson = await replayRes.json();
+    assert.equal(replayJson.replay.chain_verified, true);
+    assert.equal(replayJson.replay.step_count, 1);
+    const step = replayJson.replay.steps[0];
+    assert.equal(step.event_type, "LOCAL_REVIEW_SUBMITTED");
+    assert.equal(step.linked_receipt_sha256, json.receipt.output_sha256);
+    assert.equal(step.metadata.input_sha256, json.receipt.input_sha256);
+    assert.equal(step.metadata.seat_id, "qwen_local");
+    assert.equal(JSON.stringify(step).includes("diff --git"), false, "audit ledger must not store raw diff text");
+  }
 } finally {
   await new Promise((resolve) => runtime.server.close(resolve));
+  fs.rmSync(tempRuntimeDir, { recursive: true, force: true });
 }
 
 console.log("OPERATOR_LOCAL_REVIEW_TESTS_OK");

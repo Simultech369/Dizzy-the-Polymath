@@ -23,6 +23,7 @@ import {
 import { HitlApprovalGateway } from "../lib/hitl_approval_gateway.mjs";
 import {
   resolveCouncilEngineDir,
+  buildBridgeRequestFromSanitizedPayload,
   dispatchNextA2AToCouncilHitl,
   A2A_COUNCIL_LIVE_BRIDGE_RECEIPT_SCHEMA,
 } from "../lib/a2a_council_live_bridge.mjs";
@@ -80,6 +81,28 @@ function buildSignedA2ARequest(payload, { messageId, senderId = "subagent_resear
   } finally {
     fs.rmSync(tmpHitl, { recursive: true, force: true });
   }
+}
+
+// 1b. Verify domain-neutral verification_task wrapper defaults payout_usd to 0 (no fabricated bounty)
+{
+  const req = buildBridgeRequestFromSanitizedPayload(
+    {
+      verification_task: {
+        task_id: "docs_walkthrough_6",
+        title: "Align walkthrough chain_verified field name",
+        description: "Routine docs accuracy fix with no bounty metadata.",
+        repository: "Simultech369/Dizzy-the-Polymath",
+        sourceUrl: "https://github.com/Simultech369/Dizzy-the-Polymath/issues/6",
+        testCommand: "npm run check:docs",
+        target_files: ["docs/a2a_council_hitl_walkthrough.md"],
+      },
+    },
+    { messageId: "a2a_neutral_task_unit_1", senderId: "dizzy_cloud_instance", recipientId: "dizzy_desktop_council" }
+  );
+  assert.equal(req.payload.bounty_task.bounty_id, "docs_walkthrough_6");
+  assert.equal(req.payload.bounty_task.payout_usd, 0, "Non-bounty task must default payout_usd to 0");
+  assert.deepEqual(req.payload.bounty_task.target_files, ["docs/a2a_council_hitl_walkthrough.md"]);
+  console.log("  [PASS] 1b. Domain-neutral verification_task wrapper defaults payout_usd to 0.");
 }
 
 const councilDir = resolveCouncilEngineDir();
