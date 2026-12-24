@@ -13,6 +13,7 @@ import {
   loadOllamaModelPins,
   normalizeSha256Digest,
   parseOllamaModelRef,
+  scanLocalOllamaManifests,
   sniffWeightBlobHeader,
   verifyOllamaModelIntegrity,
 } from "../lib/ollama_weight_integrity.mjs";
@@ -129,6 +130,17 @@ try {
   assert.equal(diskInspection.format, "gguf");
   assert.equal(diskInspection.safe_format, true);
   assert.equal(diskInspection.blob_sha256_verified, true);
+
+  // Offline recursive manifest scanner discovers all local models without ollama serve
+  const scanned = await scanLocalOllamaManifests({ modelsDir });
+  assert.equal(scanned.length, 3);
+  assert.deepEqual(scanned.map((item) => item.name), [
+    "evil-pickle:latest",
+    "evil-zip:latest",
+    "qwen2.5-coder:7b",
+  ]);
+  assert.equal(scanned.find((item) => item.name === "qwen2.5-coder:7b").format, "gguf");
+  assert.equal(scanned.find((item) => item.name === "evil-pickle:latest").safe_format, false);
 
   // Write valid pinfile
   const pinfilePath = path.join(tmpDir, "ollama_model_pins.json");
