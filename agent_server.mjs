@@ -1493,6 +1493,10 @@ export async function createRuntime(opts = {}) {
           promotion_authority: false,
         },
       };
+      const rawCorrelationId = typeof body.correlation_id === "string" ? body.correlation_id.trim() : "";
+      const correlationId = rawCorrelationId
+        ? rawCorrelationId.replace(/[\r\n\0]+/g, "").slice(0, 128)
+        : plan.candidate_id;
       const reviewer = {
         role_key: selection.seat_id,
         division_key: selection.division_key || "DIV_VII",
@@ -1522,7 +1526,7 @@ export async function createRuntime(opts = {}) {
         diffText: reviewedText,
         allowCloud: false,
         trustZone: "private_self",
-        timeoutMs: Math.max(10000, Number(process.env.DIZZY_LOCAL_REVIEW_TIMEOUT_MS || 120000) || 120000),
+        timeoutMs: Math.max(10000, Number(process.env.DIZZY_LOCAL_REVIEW_TIMEOUT_MS || 180000) || 180000),
         maxTokens: Math.max(200, Number(process.env.DIZZY_LOCAL_REVIEW_MAX_TOKENS || 900) || 900),
         temperature: 0.1,
         reviewProfile: "local_fast",
@@ -1549,6 +1553,30 @@ export async function createRuntime(opts = {}) {
         outputSha256,
         result: review,
       });
+      const reviewEventType = review?.status === "submitted"
+        ? "LOCAL_REVIEW_SUBMITTED"
+        : review?.status === "skipped"
+          ? "LOCAL_REVIEW_SKIPPED"
+          : "LOCAL_REVIEW_FAILED";
+      const findingsCount = Array.isArray(review?.findings) ? review.findings.length : 0;
+      const auditEntry = unifiedAuditLedger.append({
+        surface: "routing",
+        eventType: reviewEventType,
+        correlationId,
+        trustZone: "private_self",
+        status: String(review?.status || "unknown"),
+        summary: `Local advisory review (${selection.seat_id}/${selection.model_id}) ${review?.status || "unknown"} for '${subject}' (${findingsCount} findings)`,
+        receiptSha256: outputSha256,
+        metadata: {
+          seat_id: selection.seat_id,
+          model_id: selection.model_id,
+          harness_id: selection.harness_id,
+          authority: LOCAL_REVIEW_AUTHORITY,
+          input_sha256: inputSha256,
+          reviewed_chars: reviewedChars,
+          findings_count: findingsCount,
+        },
+      });
       const status = review?.status === "submitted"
         ? 200
         : review?.status === "skipped"
@@ -1559,6 +1587,8 @@ export async function createRuntime(opts = {}) {
         ok: review?.status === "submitted",
         status: review?.status || "unknown",
         authority: LOCAL_REVIEW_AUTHORITY,
+        correlation_id: correlationId,
+        audit_entry_hash: auditEntry.entry_hash,
         summary: review?.summary || "",
         findings: Array.isArray(review?.findings) ? review.findings : [],
         skipped_reason: review?.skipped_reason || "",
