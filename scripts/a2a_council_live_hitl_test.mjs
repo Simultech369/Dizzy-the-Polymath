@@ -205,8 +205,19 @@ try {
   assert.equal(dispatchJson.assigned_lane, "SECURITY_REVIEWER");
   assert.equal(dispatchJson.council_receipt_authority, "rehearsal_receipt");
   assert.equal(dispatchJson.workflow_state, "waiting_for_approval");
+  assert.equal(dispatchJson.a2a_ack?.action, "ACKNOWLEDGED", "Option A: A2A transport lease must ACK immediately on durable HITL handoff");
+  assert.equal(dispatchJson.a2a_ack?.outcome, "CHECKPOINTED_FOR_HITL");
   assert.ok(dispatchJson.resume_token.startsWith("hitl_tok_"));
-  console.log(`  [PASS] 2c. CouncilEngine (${dispatchJson.assigned_lane}) verified receipt -> paused at waiting_for_approval.`);
+
+  // Option A check: 0 in-flight leases immediately after dispatch-next hands off to HitlApprovalGateway
+  const statsAfterDispatch = await (
+    await fetch(`${baseUrl}/api/a2a/mailbox/stats`, {
+      headers: { authorization: `Bearer ${OPERATOR_TOKEN}` },
+    })
+  ).json();
+  assert.equal(statsAfterDispatch.stats.leased_count, 0, "Expected 0 active A2A leases once HITL checkpoint is persisted");
+  assert.equal(statsAfterDispatch.stats.queued_count, 0);
+  console.log(`  [PASS] 2c. CouncilEngine (${dispatchJson.assigned_lane}) verified receipt -> paused at waiting_for_approval & retired A2A lease.`);
 
   // 2e. Verify Operator Inbox surfaces pending approval with unified inspect_correlation_id
   const inboxRes = await fetch(`${baseUrl}/api/operator/inbox`, {
@@ -260,8 +271,7 @@ try {
   const resumeJson = await resumeRes.json();
   assert.equal(resumeRes.status, 200);
   assert.equal(resumeJson.result.workflow_state, "resumed");
-  assert.equal(resumeJson.a2a_ack?.action, "ACKNOWLEDGED");
-  console.log("  [PASS] 2e. Operator approved + resumed checkpoint and acknowledged A2A lease.");
+  console.log("  [PASS] 2e. Operator approved + resumed checkpoint cleanly (lease already retired on handoff).");
 
   // 2h. Verify single unbroken hash-chained trace in /api/operator/audit-replay
   const replayRes = await fetch(
@@ -279,9 +289,9 @@ try {
     "A2A_PAYLOAD_SANITIZED",
     "COUNCIL_BRIDGE_VERIFIED",
     "CHECKPOINT_CREATED",
+    "A2A_ENVELOPE_ACKNOWLEDGED",
     "CHECKPOINT_APPROVED",
     "CHECKPOINT_RESUMED",
-    "A2A_ENVELOPE_ACKNOWLEDGED",
   ];
   const positions = expectedOrder.map((t) => eventTypes.indexOf(t));
   assert.ok(positions.every((p) => p >= 0), `Missing replay events: ${JSON.stringify(eventTypes)}`);
@@ -291,7 +301,7 @@ try {
   assert.ok(ascending || descending, `Replay events out of causal order: ${JSON.stringify(eventTypes)}`);
   console.log("  [PASS] 2f. /api/operator/audit-replay returned all 7 hash-chained events under one correlation_id.");
 
-  // 3. Verify rejection path also closes the A2A lease cleanly
+  // 3. Verify rejection path resolves cleanly after Option A handoff
   const rejectCorrelationId = `a2a_live_reject_${Date.now()}`;
   const rejectSigned = buildSignedA2ARequest(
     {
@@ -321,6 +331,7 @@ try {
       body: JSON.stringify({ recipient_id: "oss_council" }),
     })
   ).json();
+  assert.equal(rejectDispatch.a2a_ack?.action, "ACKNOWLEDGED");
   const rejectRes = await fetch(`${baseUrl}/api/operator/inbox/resolve`, {
     method: "POST",
     headers: operatorHeaders,
@@ -334,14 +345,272 @@ try {
   const rejectJson = await rejectRes.json();
   assert.equal(rejectRes.status, 200);
   assert.equal(rejectJson.result.workflow_state, "rejected");
-  assert.equal(rejectJson.a2a_ack?.action, "ACKNOWLEDGED");
-  console.log("  [PASS] 3. Operator rejection transitions to rejected and acknowledges A2A lease.");
-} finally {
+  console.log("  [PASS] 3. Operator rejection transitions to rejected cleanly.");
+
+  // 4. Test D (Poison-pill dead-lettering): disallowed testCommand must dead-letter and NOT head-of-line block
+  const poisonId = `a2a_poison_cmd_${Date.now()}`;
+  const poisonReq = buildSignedA2ARequest(
+    {
+      id: "poison_206",
+      title: "Poison command task",
+      description: "Should fail closed and dead-letter instead of looping forever.",
+      platform: "github_issue",
+      repository: "Simultech369/Dizzy-the-Polymath",
+      sourceUrl: "https://github.com/Simultech369/Dizzy-the-Polymath/issues/206",
+      testCommand: "npm run disallowed_eval_script",
+      target_files: ["lib/routing_policy.mjs"],
+      payoutUsd: 0,
+      difficulty: "easy",
+    },
+    { messageId: poisonId }
+  );
+  const poisonIngress = await fetch(`${baseUrl}/api/a2a/incoming`, {
+    method: "POST",
+    headers: poisonReq.headers,
+    body: poisonReq.rawBody,
+  });
+  assert.equal(poisonIngress.status, 200);
+  const poisonDispatchRes = await fetch(`${baseUrl}/api/operator/a2a/dispatch-next`, {
+    method: "POST",
+    headers: operatorHeaders,
+    body: JSON.stringify({ recipient_id: "oss_council" }),
+  });
+  assert.equal(poisonDispatchRes.status, 400);
+  const statsAfterPoison = await (
+    await fetch(`${baseUrl}/api/a2a/mailbox/stats`, {
+      headers: { authorization: `Bearer ${OPERATOR_TOKEN}` },
+    })
+  ).json();
+  assert.equal(statsAfterPoison.stats.queued_count, 0, "Poison-pill message must not remain queued");
+  assert.equal(statsAfterPoison.stats.leased_count, 0, "Poison-pill message must not remain leased");
+  assert.ok(statsAfterPoison.stats.dead_letter_count >= 1, "Poison-pill message must move to dead-letter");
+  console.log("  [PASS] 4. Deterministic Council rejection dead-letters poison-pill message without blocking queue head.");
+
+  // 5. Test B + Test C (Daemon cold restart mid-pause at waiting_for_approval + duplicate message_id tombstone)
+  const restartCorrelationId = `a2a_cold_restart_${Date.now()}`;
+  const restartPayload = {
+    id: "patch_audit_207",
+    title: "Security: Cold restart HITL continuity check",
+    description: "Pause at waiting_for_approval, restart daemon, deduplicate retry, then approve and resume.",
+    platform: "github_issue",
+    repository: "Simultech369/Dizzy-the-Polymath",
+    sourceUrl: "https://github.com/Simultech369/Dizzy-the-Polymath/issues/207",
+    testCommand: "npm test",
+    target_files: ["lib/a2a_council_live_bridge.mjs"],
+    payoutUsd: 0,
+    difficulty: "medium",
+  };
+  const restartReq = buildSignedA2ARequest(restartPayload, { messageId: restartCorrelationId });
+  assert.equal((await fetch(`${baseUrl}/api/a2a/incoming`, {
+    method: "POST",
+    headers: restartReq.headers,
+    body: restartReq.rawBody,
+  })).status, 200);
+
+  const restartDispatch = await (
+    await fetch(`${baseUrl}/api/operator/a2a/dispatch-next`, {
+      method: "POST",
+      headers: operatorHeaders,
+      body: JSON.stringify({ recipient_id: "oss_council" }),
+    })
+  ).json();
+  assert.equal(restartDispatch.workflow_state, "waiting_for_approval");
+  assert.equal(restartDispatch.a2a_ack?.action, "ACKNOWLEDGED");
+
+  // Stop daemon #1 while paused at waiting_for_approval, boot daemon #2 against same runtime/ dirs
   await server.stop();
+  const server2 = await startServer({
+    port: 0,
+    bindHost: "127.0.0.1",
+    dashboardEnabled: true,
+    authToken: OPERATOR_TOKEN,
+    publicSurfaceMode: "closed",
+    redisUrl: "",
+    a2aSecret: A2A_SECRET,
+    auditLedgerPath: path.join(runtimeTmp, "unified_audit_ledger.jsonl"),
+    hitlLedgerDir: path.join(runtimeTmp, "hitl"),
+    hitlSecret: OPERATOR_TOKEN,
+  });
+  const baseUrl2 = `http://127.0.0.1:${server2.boundPort}`;
+  const operatorHeaders2 = {
+    "content-type": "application/json",
+    authorization: `Bearer ${OPERATOR_TOKEN}`,
+    origin: baseUrl2,
+  };
+  try {
+    // Re-sending the same logical message_id with a fresh signed envelope after restart must deduplicate
+    const retrySigned = buildSignedA2ARequest(restartPayload, { messageId: restartCorrelationId });
+    const retryIngressRes = await fetch(`${baseUrl2}/api/a2a/incoming`, {
+      method: "POST",
+      headers: retrySigned.headers,
+      body: retrySigned.rawBody,
+    });
+    const retryIngressJson = await retryIngressRes.json();
+    assert.equal(retryIngressRes.status, 200);
+    assert.equal(retryIngressJson.deduplicated, true, "Duplicate message_id after restart must deduplicate at /api/a2a/incoming");
+    assert.equal(retryIngressJson.receipt.action, "DEDUPLICATED");
+    assert.equal(retryIngressJson.receipt.checkpoint_id, restartDispatch.checkpoint_id);
+
+    const stats2 = await (
+      await fetch(`${baseUrl2}/api/a2a/mailbox/stats`, {
+        headers: { authorization: `Bearer ${OPERATOR_TOKEN}` },
+      })
+    ).json();
+    assert.equal(stats2.stats.queued_count, 0, "Deduplicated retry must not enter mailbox queue");
+
+    // Approve + resume across cold restart succeeds cleanly with full 7-event verified chain
+    const app2 = await fetch(`${baseUrl2}/api/operator/inbox/resolve`, {
+      method: "POST",
+      headers: operatorHeaders2,
+      body: JSON.stringify({
+        action: "approve",
+        resume_token: restartDispatch.resume_token,
+        approver_id: "simul_operator",
+      }),
+    });
+    assert.equal(app2.status, 200);
+
+    const res2 = await fetch(`${baseUrl2}/api/operator/inbox/resolve`, {
+      method: "POST",
+      headers: operatorHeaders2,
+      body: JSON.stringify({
+        action: "resume",
+        resume_token: restartDispatch.resume_token,
+        run_id: restartCorrelationId,
+        actor_id: "simul_operator",
+      }),
+    });
+    const res2Json = await res2.json();
+    assert.equal(res2.status, 200);
+    assert.equal(res2Json.result.workflow_state, "resumed");
+
+    const replay2 = await (
+      await fetch(`${baseUrl2}/api/operator/audit-replay?correlation_id=${encodeURIComponent(restartCorrelationId)}`, {
+        headers: { authorization: `Bearer ${OPERATOR_TOKEN}` },
+      })
+    ).json();
+    assert.equal(replay2.replay.chain_verified, true);
+    const replay2Types = replay2.replay.steps.map((ev) => ev.event_type);
+    for (const requiredType of expectedOrder) {
+      assert.ok(replay2Types.includes(requiredType), `Cold-restart replay missing ${requiredType}: ${JSON.stringify(replay2Types)}`);
+    }
+    assert.ok(replay2Types.includes("A2A_ENVELOPE_DEDUPLICATED"), "Expected A2A_ENVELOPE_DEDUPLICATED event in replay");
+    console.log("  [PASS] 5. Cold restart mid-pause preserves HITL resolution, deduplicates retried message_id, and keeps audit chain verified.");
+  } finally {
+    await server2.stop();
+  }
+} finally {
+  await server.stop().catch(() => {});
   fs.rmSync(runtimeTmp, { recursive: true, force: true });
   for (const [key, val] of Object.entries(prevEnv)) {
     if (val === undefined) delete process.env[key];
     else process.env[key] = val;
+  }
+}
+
+// 6. Direct unit proof of Test A (>5-min lease window) & Test C (orphaned running recovery + post-checkpoint crash dedup)
+{
+  const unitTmp = fs.mkdtempSync(path.join(os.tmpdir(), "dizzy-a2a-option-a-unit-"));
+  try {
+    const queue = new A2AMailboxQueue({ requireSignature: false });
+    const gw = new HitlApprovalGateway({ ledgerDir: unitTmp, secret: OPERATOR_TOKEN });
+
+    // 6a. Lease window expires while paused at waiting_for_approval -> no redelivery, no duplicate checkpoint
+    const msgA = createA2AMessage({
+      id: "a2a_option_a_ttl_test",
+      senderId: "subagent_researcher",
+      recipientId: "oss_council",
+      messageType: "task_delegation",
+      trustZone: "trusted_collaborator",
+      payload: {
+        id: "ttl_task_1",
+        title: "Security: TTL independence check",
+        description: "Ensure 20ms transport lease cannot re-trigger dispatch after durable checkpoint handoff.",
+        testCommand: "npm test",
+        target_files: ["lib/a2a_council_live_bridge.mjs"],
+      },
+    });
+    queue.enqueue(msgA);
+    const outA = dispatchNextA2AToCouncilHitl({
+      a2aMailboxQueue: queue,
+      hitlApprovalGateway: gw,
+      councilEngineDir: councilDir,
+      leaseTimeoutMs: 5000,
+    });
+    assert.equal(outA.dispatched, true);
+    assert.equal(outA.a2a_ack?.action, "ACKNOWLEDGED");
+    assert.equal(queue.getStats().leased_count, 0);
+    assert.equal(queue.pruneExpiredLeases().recovered_count, 0);
+    const afterTtl = dispatchNextA2AToCouncilHitl({
+      a2aMailboxQueue: queue,
+      hitlApprovalGateway: gw,
+      councilEngineDir: councilDir,
+      leaseTimeoutMs: 5000,
+    });
+    assert.equal(afterTtl.dispatched, false);
+    assert.equal(afterTtl.status, "EMPTY_QUEUE");
+
+    // 6b. Crash window after requestApproval & before ACK -> redelivered message deduplicates without throwing Run already exists
+    const dupMsg = createA2AMessage({
+      id: "a2a_option_a_ttl_test",
+      senderId: "subagent_researcher",
+      recipientId: "oss_council",
+      messageType: "task_delegation",
+      trustZone: "trusted_collaborator",
+      payload: {
+        id: "ttl_task_1",
+        title: "Security: TTL independence check",
+        description: "Simulated redelivery of already-checkpointed message_id.",
+        testCommand: "npm test",
+        target_files: ["lib/a2a_council_live_bridge.mjs"],
+      },
+    });
+    queue.enqueue(dupMsg);
+    const dedupOut = dispatchNextA2AToCouncilHitl({
+      a2aMailboxQueue: queue,
+      hitlApprovalGateway: gw,
+      councilEngineDir: councilDir,
+    });
+    assert.equal(dedupOut.dispatched, false);
+    assert.equal(dedupOut.deduplicated, true);
+    assert.equal(dedupOut.status, "ALREADY_CHECKPOINTED");
+    assert.equal(dedupOut.checkpoint_id, outA.checkpoint_id);
+    assert.equal(queue.getStats().leased_count, 0);
+
+    // 6c. Micro-window crash after startRun ('running', checkpoint_id: null) -> recovered cleanly into waiting_for_approval
+    const orphanId = "a2a_orphaned_running_crash";
+    gw.startRun({ runId: orphanId, actionType: "a2a_council_verification" });
+    assert.equal(gw.getRun(orphanId).workflow_state, "running");
+    assert.equal(gw.getRun(orphanId).checkpoint_id, null);
+
+    const orphanMsg = createA2AMessage({
+      id: orphanId,
+      senderId: "subagent_researcher",
+      recipientId: "oss_council",
+      messageType: "task_delegation",
+      trustZone: "trusted_collaborator",
+      payload: {
+        id: "orphan_task_1",
+        title: "Security: Orphan running run recovery",
+        description: "Recover a run that crashed after startRun and before requestApproval.",
+        testCommand: "npm test",
+        target_files: ["lib/a2a_council_live_bridge.mjs"],
+      },
+    });
+    queue.enqueue(orphanMsg);
+    const recoveredOut = dispatchNextA2AToCouncilHitl({
+      a2aMailboxQueue: queue,
+      hitlApprovalGateway: gw,
+      councilEngineDir: councilDir,
+    });
+    assert.equal(recoveredOut.dispatched, true);
+    assert.equal(recoveredOut.recovered_orphaned_run, true);
+    assert.equal(recoveredOut.workflow_state, "waiting_for_approval");
+    assert.equal(recoveredOut.a2a_ack?.action, "ACKNOWLEDGED");
+    assert.equal(queue.getStats().leased_count, 0);
+    console.log("  [PASS] 6. Option A unit proofs passed (lease TTL independence, post-checkpoint crash dedup, orphaned running recovery).");
+  } finally {
+    fs.rmSync(unitTmp, { recursive: true, force: true });
   }
 }
 

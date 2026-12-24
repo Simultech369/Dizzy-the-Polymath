@@ -358,4 +358,33 @@ const hmacSecret = "super-secret-hmac-key";
   console.log("  [PASS] Test 14: Ed25519 signer authorization is bound to sender and trust-zone scope");
 }
 
-console.log("\n[test:a2a-mailbox-bridge] ALL 14 TESTS PASSED CLEANLY.\n");
+// Test 15: Bounded delivery attempts automatically dead-letter poison-pill messages
+{
+  const mailbox = new A2AMailboxQueue({ maxDeliveryAttempts: 2 });
+  const poisonMsg = createA2AMessage({
+    senderId: "codex",
+    recipientId: "oss_council",
+    messageType: "task_delegation",
+    payload: { bad_task: true },
+  });
+  mailbox.enqueue(poisonMsg);
+
+  const attempt1 = mailbox.dequeue({ recipientId: "oss_council", leaseTimeoutMs: 10 });
+  assert.equal(attempt1.length, 1);
+  assert.equal(attempt1[0].delivery_attempts, 1);
+  await new Promise((resolve) => setTimeout(resolve, 25));
+
+  const attempt2 = mailbox.dequeue({ recipientId: "oss_council", leaseTimeoutMs: 10 });
+  assert.equal(attempt2.length, 1);
+  assert.equal(attempt2[0].delivery_attempts, 2);
+  await new Promise((resolve) => setTimeout(resolve, 25));
+
+  const attempt3 = mailbox.dequeue({ recipientId: "oss_council", leaseTimeoutMs: 10 });
+  assert.equal(attempt3.length, 0, "Poison-pill message must be dead-lettered after maxDeliveryAttempts");
+  assert.equal(mailbox.getStats().queued_count, 0);
+  assert.equal(mailbox.getStats().leased_count, 0);
+  assert.equal(mailbox.getStats().dead_letter_count, 1);
+  console.log("  [PASS] Test 15: Bounded delivery attempts automatically dead-letter poison-pill messages");
+}
+
+console.log("\n[test:a2a-mailbox-bridge] ALL 15 TESTS PASSED CLEANLY.\n");
