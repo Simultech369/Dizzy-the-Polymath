@@ -53,6 +53,7 @@
         "test:review-supervisor": "node ./scripts/review_loop_supervisor_test.mjs",
         "test:review-synthesis": "node ./scripts/review_synthesis_test.mjs",
         "test:local-review": "node ./scripts/operator_local_review_test.mjs",
+        "test:ollama-weight-integrity": "node ./scripts/ollama_weight_integrity_test.mjs",
         "test:backend-rca": "node ./scripts/backend_connection_rca_test.mjs",
         "test:ai-sre-diagnose": "node ./scripts/ai_sre_diagnose_test.mjs",
         "test:rehearsal-gate": "node --disable-warning=ExperimentalWarning ./scripts/rehearsal_gate_test.mjs",
