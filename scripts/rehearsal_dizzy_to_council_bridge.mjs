@@ -12,14 +12,19 @@ import {
   validateBridgeResponse,
   NODE_PYTHON_BRIDGE_RESPONSE_SCHEMA,
 } from "../lib/node_python_council_bridge_contract.mjs";
+import {
+  resolveCouncilEngineDir,
+  resolvePythonBin,
+} from "../lib/a2a_council_live_bridge.mjs";
 
-const SIBLING_COUNCIL_REPO = path.resolve("../CouncilEngine");
-const DEFAULT_COUNCIL_ENGINE_DIR = fs.existsSync(path.join(SIBLING_COUNCIL_REPO, "bridge_rehearsal_runner.py"))
-  ? SIBLING_COUNCIL_REPO
-  : (process.env.USERPROFILE
-    ? path.join(process.env.USERPROFILE, ".gemini", "antigravity", "scratch", "council_engine")
-    : path.resolve("../scratch/council_engine"));
-const COUNCIL_ENGINE_DIR = process.env.COUNCIL_ENGINE_DIR || DEFAULT_COUNCIL_ENGINE_DIR;
+const COUNCIL_ENGINE_DIR = resolveCouncilEngineDir();
+if (!COUNCIL_ENGINE_DIR) {
+  throw new Error(
+    "CouncilEngine checkout containing bridge_rehearsal_runner.py was not found. " +
+    "Set COUNCIL_ENGINE_DIR or place Simultech369/CouncilEngine at ../CouncilEngine."
+  );
+}
+const PYTHON_BIN = resolvePythonBin();
 const REHEARSAL_SCRATCH_DIR = path.resolve("artifacts/bridge_rehearsal");
 const INPUT_ENVELOPE_PATH = path.join(REHEARSAL_SCRATCH_DIR, "inputs", "bridge_rehearsal_payload.json");
 const OUTPUT_RECEIPT_PATH = path.join(REHEARSAL_SCRATCH_DIR, "outputs", "bridge_rehearsal_receipt.json");
@@ -97,7 +102,7 @@ console.log(`  [PASS] Bridge request written to: ${INPUT_ENVELOPE_PATH}`);
 // 4. Invoke Council Engine (Python Patch 10E)
 console.log("[step-4] Crossing A2A bridge into Python Council Engine...");
 const pythonScript = path.join(COUNCIL_ENGINE_DIR, "bridge_rehearsal_runner.py");
-const pythonOutput = execFileSync("python", [pythonScript, INPUT_ENVELOPE_PATH, OUTPUT_RECEIPT_PATH], {
+const pythonOutput = execFileSync(PYTHON_BIN, [pythonScript, INPUT_ENVELOPE_PATH, OUTPUT_RECEIPT_PATH], {
   encoding: "utf8",
 });
 console.log("  [Python Subprocess Output]:\n" + pythonOutput.trim());
