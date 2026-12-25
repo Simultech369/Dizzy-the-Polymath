@@ -10,6 +10,10 @@ import {
   adaptScanResultToBridgeRequest,
   validateBridgeResponse,
 } from "../lib/node_python_council_bridge_contract.mjs";
+import {
+  resolveCouncilEngineDir,
+  resolvePythonBin,
+} from "../lib/a2a_council_live_bridge.mjs";
 
 const REDIS_URL = process.env.REDIS_URL || "redis://127.0.0.1:6379";
 const QUEUE_PREFIX = process.env.DIZZY_QUEUE_PREFIX || "dizzy";
@@ -17,9 +21,6 @@ const DEFAULT_REPOSITORY = "ethereum/ethereum-org-website";
 const DEFAULT_LABEL = "bounty";
 const DEFAULT_OUTPUT_PATH = path.join("artifacts", "bounty_scan_results.json");
 const DEFAULT_REHEARSAL_OUTPUT_PATH = path.join("artifacts", "bounty_scan_bridge_rehearsal.json");
-const DEFAULT_COUNCIL_ENGINE_DIR = process.env.USERPROFILE
-  ? path.join(process.env.USERPROFILE, ".gemini", "antigravity", "scratch", "council_engine")
-  : path.resolve("../scratch/council_engine");
 
 export const MOCK_BOUNTY_LISTINGS = Object.freeze([
   Object.freeze({
@@ -307,8 +308,8 @@ export async function runScannerBridgeRehearsal({
   repository = DEFAULT_REPOSITORY,
   label = DEFAULT_LABEL,
   outputPath = DEFAULT_REHEARSAL_OUTPUT_PATH,
-  councilEngineDir = process.env.COUNCIL_ENGINE_DIR || DEFAULT_COUNCIL_ENGINE_DIR,
-  pythonBin = process.env.PYTHON_BIN || "python",
+  councilEngineDir = null,
+  pythonBin = null,
   logger = defaultLogger(),
   demoMode = true,
 } = {}) {
@@ -330,9 +331,11 @@ export async function runScannerBridgeRehearsal({
     requestedReceiptAuthority: "rehearsal_receipt",
   });
 
+  const resolvedCouncilEngineDir = resolveCouncilEngineDir(councilEngineDir);
+  const resolvedPythonBin = resolvePythonBin(pythonBin);
   const receipts = [];
   const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "dizzy-bridge-scan-"));
-  const runnerScript = councilEngineDir ? path.join(councilEngineDir, "bridge_rehearsal_runner.py") : null;
+  const runnerScript = resolvedCouncilEngineDir ? path.join(resolvedCouncilEngineDir, "bridge_rehearsal_runner.py") : null;
   const canExecuteSubprocess = runnerScript && fs.existsSync(runnerScript);
 
   try {
@@ -344,7 +347,7 @@ export async function runScannerBridgeRehearsal({
         fs.writeFileSync(inputPath, JSON.stringify(bridgeRequest, null, 2), "utf8");
 
         logger.info(`[scanner:bridge] Executing sidecar bridge runner for request: ${bridgeRequest.request_id}`);
-        execFileSync(pythonBin, [runnerScript, inputPath, outReceiptPath], {
+        execFileSync(resolvedPythonBin, [runnerScript, inputPath, outReceiptPath], {
           encoding: "utf8",
           timeout: 30_000,
         });
