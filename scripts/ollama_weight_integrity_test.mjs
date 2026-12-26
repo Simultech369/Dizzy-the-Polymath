@@ -545,8 +545,11 @@ try {
 
     const envKeys = [
       "DIZZY_CHAT_BACKEND",
+      "OLLAMA_BASE_URL",
+      "OLLAMA_MODEL",
       "OPENAI_COMPAT_BASE_URL",
       "OPENAI_COMPAT_MODEL",
+      "OPENAI_COMPAT_API_KEY",
       "OLLAMA_MODELS",
       "DIZZY_OLLAMA_PIN_MODE",
       "DIZZY_OLLAMA_MODEL_PINS_PATH",
@@ -556,9 +559,12 @@ try {
     ];
     const savedEnv = Object.fromEntries(envKeys.map((k) => [k, process.env[k]]));
     try {
-      process.env.DIZZY_CHAT_BACKEND = "openai_compat";
-      process.env.OPENAI_COMPAT_BASE_URL = "http://127.0.0.1:11434/v1";
-      process.env.OPENAI_COMPAT_MODEL = "qwen2.5-coder:7b";
+      process.env.DIZZY_CHAT_BACKEND = "local";
+      process.env.OLLAMA_BASE_URL = "http://127.0.0.1:11434/v1";
+      process.env.OLLAMA_MODEL = "qwen2.5-coder:7b";
+      delete process.env.OPENAI_COMPAT_BASE_URL;
+      delete process.env.OPENAI_COMPAT_MODEL;
+      delete process.env.OPENAI_COMPAT_API_KEY;
       process.env.OLLAMA_MODELS = modelsDir;
       process.env.DIZZY_OLLAMA_PIN_MODE = "enforced";
       process.env.DIZZY_OLLAMA_MODEL_PINS_PATH = wrongPinPath;
