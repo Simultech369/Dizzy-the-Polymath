@@ -18,7 +18,7 @@
 
 **Current public-view status:** this repository is ready for serious collaborator review from this checkout, not a hosted production launch. Public and dashboard wording follows [Public Truth Language](docs/public_truth_language.md): say what is verified, what is rehearsal, what is local, and what remains operator-mediated.
 
-`/api/a2a/incoming` is a single-runtime, shared-secret signed JSON ingress proof (with optional local Ed25519 trust-store verification). It does not prove external peer identity, signed responses, distributed replay protection, or cross-runtime interoperability. Start with [QUICKSTART.md](QUICKSTART.md) or [Dizzy Thesis In 15 Minutes](docs/thesis_in_15_minutes.md). For background orientation, see [Worldview and Governance Direction](docs/worldview_and_governance_direction.md).
+`/api/a2a/incoming` is a single-runtime, shared-secret signed JSON ingress proof (with optional local Ed25519 trust-store verification, persistent local SQLite/JSONL replay-nonce windowing across restarts, and signed local outbound completion/rejection receipts via `GET /api/operator/a2a/receipts`). It does not prove external peer identity, distributed cross-host replay protection, or cross-runtime federation. Start with [QUICKSTART.md](QUICKSTART.md) or [Dizzy Thesis In 15 Minutes](docs/thesis_in_15_minutes.md). For background orientation, see [Worldview and Governance Direction](docs/worldview_and_governance_direction.md).
 
 ---
 
@@ -123,7 +123,8 @@ Every core governance rule is backed by a deterministic local test command:
 | Loopback auth, rate limits, proxy IP mistrust, symlink & HTTP bounds | `agent_server.mjs`, `lib/ingress_gateway.mjs` | `npm test` |
 | Unified hash-linked audit ledger & debug replay | `lib/unified_audit_ledger.mjs`, `lib/receipt_trace_viewer.mjs` | `npm run test:audit-ledger` |
 | Tool sandbox zone allowlists, traversal block, input/output PII scrub | `lib/tool_guardrails_middleware.mjs`, `lib/tools.mjs` | `npm run test:tool-guardrails` |
-| Signed A2A ingress (HMAC/Ed25519) + mailbox injection/PII sanitization | `lib/a2a_boundary_guard.mjs`, `lib/a2a_mailbox_bridge.mjs`, `lib/inter_agent_sanitization_proxy.mjs` | `npm run test:a2a-boundary && npm run test:a2a-mailbox` |
+| Signed A2A ingress (HMAC/Ed25519), persistent replay window, signed outbound receipts & mailbox sanitization | `lib/a2a_boundary_guard.mjs`, `lib/a2a_replay_window_store.mjs`, `lib/a2a_mailbox_bridge.mjs`, `lib/a2a_council_live_bridge.mjs` | `npm run test:a2a-boundary && npm run test:a2a-replay-window && npm run test:a2a-mailbox` |
+| Local Ollama weight digest pinning & static GGUF/safetensors format gate (no backdoor-free claim) | `lib/ollama_weight_integrity.mjs`, `lib/openai_compat_client.mjs`, `lib/review_model_runner.mjs` | `npm run test:ollama-weight-integrity` |
 | Source-grounded answers, missing-evidence flags, spoof/poison detection | `lib/citation_grounding_verifier.mjs`, `lib/support_class_engine.mjs` | `npm run test:citation-grounding && npm run test:dispatch-grounding` |
 | Memory zone/sensitivity partitioning, keep/delete receipts, poison scan | `lib/cognitive_memory_engine.mjs`, `lib/memory_hygiene_scanner.mjs` | `npm run test:cognitive-memory && npm run test:memory-hygiene` |
 | PII placeholder masking before hosted models + private-zone DLP block | `lib/pii_safe_inference_proxy.mjs`, `lib/dispatch.mjs` | `npm run test:pii-proxy` |
