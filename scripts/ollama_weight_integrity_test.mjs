@@ -18,6 +18,9 @@ import {
   verifyOllamaModelIntegrity,
 } from "../lib/ollama_weight_integrity.mjs";
 import { executeReviewerModelReview } from "../lib/review_model_runner.mjs";
+import { openaiCompatGenerate } from "../lib/openai_compat_client.mjs";
+import { handleIncomingMessage } from "../lib/dispatch.mjs";
+import { UnifiedAuditLedger } from "../lib/unified_audit_ledger.mjs";
 import { buildReviewCyclePlan } from "../lib/review_cycle_orchestrator.mjs";
 import {
   probeModel,
@@ -365,21 +368,36 @@ try {
   assert.equal(blockedReview.weight_integrity.blocked, true);
 
   let verifiedGenerateCalled = false;
-  const verifiedReview = await executeReviewerModelReview({
-    plan,
-    reviewer: { role_key: "qwen_local", primary_model: "qwen2.5-coder:7b", lens: "implementation" },
-    diffText: "diff --git a/x b/x",
-    ollamaPinsPath: pinfilePath,
-    ollamaPinMode: "enforced",
-    ollamaModelsDir: modelsDir,
-    ollamaVerifyBlobContent: true,
-    fetchOllamaTags: null,
-    generateText: async () => {
-      verifiedGenerateCalled = true;
-      return JSON.stringify({ summary: "Pinned model verified.", findings: [], disagreements: [] });
-    },
-  });
+  let verifiedGenerateOpts = null;
+  const reviewerFetchUrls = [];
+  const origFetchForReview = globalThis.fetch;
+  let verifiedReview;
+  try {
+    globalThis.fetch = async (url) => {
+      reviewerFetchUrls.push(String(url));
+      throw new Error(`Unexpected network fetch during fetchOllamaTags: null review: ${url}`);
+    };
+    verifiedReview = await executeReviewerModelReview({
+      plan,
+      reviewer: { role_key: "qwen_local", primary_model: "qwen2.5-coder:7b", lens: "implementation" },
+      diffText: "diff --git a/x b/x",
+      ollamaPinsPath: pinfilePath,
+      ollamaPinMode: "enforced",
+      ollamaModelsDir: modelsDir,
+      ollamaVerifyBlobContent: true,
+      fetchOllamaTags: null,
+      generateText: async (opts) => {
+        verifiedGenerateCalled = true;
+        verifiedGenerateOpts = opts;
+        return JSON.stringify({ summary: "Pinned model verified.", findings: [], disagreements: [] });
+      },
+    });
+  } finally {
+    globalThis.fetch = origFetchForReview;
+  }
+  assert.equal(reviewerFetchUrls.length, 0, "fetchOllamaTags: null in executeReviewerModelReview must never fetch /api/tags");
   assert.equal(verifiedGenerateCalled, true);
+  assert.equal(verifiedGenerateOpts?.skipOllamaIntegrityGate, true, "executeReviewerModelReview must set skipOllamaIntegrityGate: true after pre-verifying");
   assert.equal(verifiedReview.status, "submitted");
   assert.equal(verifiedReview.weight_integrity.status, "verified");
   assert.equal(verifiedReview.weight_integrity.verified, true);
@@ -443,6 +461,184 @@ try {
     digest_mismatch: 1,
     verified: 1,
   });
+
+  // 6. End-to-end integration with lib/openai_compat_client.mjs (Dashboard Chat / general Ollama inference)
+  const originalFetch = globalThis.fetch;
+  try {
+    const fetchedUrls = [];
+    globalThis.fetch = async (url) => {
+      fetchedUrls.push(String(url));
+      return new Response(JSON.stringify({
+        choices: [{ message: { content: "hi from verified ollama" } }],
+      }), { status: 200, headers: { "content-type": "application/json" } });
+    };
+
+    await assert.rejects(
+      () => openaiCompatGenerate({
+        baseUrl: "http://127.0.0.1:11434/v1",
+        model: "qwen2.5-coder:7b",
+        messages: [{ role: "user", content: "hi" }],
+        ollamaPins: wrongPin,
+        ollamaPinMode: "enforced",
+        ollamaModelsDir: modelsDir,
+        fetchOllamaTags: null,
+      }),
+      (err) => err?.code === "OLLAMA_WEIGHT_INTEGRITY_BLOCKED"
+        && err?.blocked_reason === "ollama_weight_integrity_blocked"
+        && err?.weight_integrity?.status === "digest_mismatch",
+    );
+    assert.equal(fetchedUrls.length, 0, "openaiCompatGenerate must NEVER invoke Ollama fetch when weight integrity blocks");
+
+    const chatOk = await openaiCompatGenerate({
+      baseUrl: "http://127.0.0.1:11434/v1",
+      model: "qwen2.5-coder:7b",
+      messages: [{ role: "user", content: "hi" }],
+      ollamaPinsPath: pinfilePath,
+      ollamaPinMode: "enforced",
+      ollamaModelsDir: modelsDir,
+      ollamaVerifyBlobContent: true,
+      fetchOllamaTags: null,
+    });
+    assert.deepEqual(
+      fetchedUrls,
+      ["http://127.0.0.1:11434/v1/chat/completions"],
+      "fetchOllamaTags: null must call only /v1/chat/completions and never /api/tags",
+    );
+    assert.equal(chatOk.text, "hi from verified ollama");
+    assert.equal(chatOk.weight_integrity?.status, "verified");
+    assert.equal(chatOk.weight_integrity?.verified, true);
+    assert.equal(chatOk.weight_integrity?.blob_sha256_verified, true);
+
+    // Pre-aborted caller signal must fail fast before running weight integrity verification or fetch
+    const abortedController = new AbortController();
+    abortedController.abort();
+    let abortedVerifyCalled = false;
+    let abortedFetchCalled = false;
+    globalThis.fetch = async () => {
+      abortedFetchCalled = true;
+      return new Response("{}", { status: 200 });
+    };
+    await assert.rejects(
+      () => openaiCompatGenerate({
+        baseUrl: "http://127.0.0.1:11434/v1",
+        model: "qwen2.5-coder:7b",
+        messages: [{ role: "user", content: "hi" }],
+        ollamaPinsPath: pinfilePath,
+        ollamaPinMode: "enforced",
+        ollamaModelsDir: modelsDir,
+        verifyOllamaIntegrity: async () => {
+          abortedVerifyCalled = true;
+          return { blocked: false, status: "verified" };
+        },
+        signal: abortedController.signal,
+      }),
+      (err) => err?.code === "REQUEST_ABORTED",
+    );
+    assert.equal(abortedVerifyCalled, false, "pre-aborted signal must not invoke verifyOllamaIntegrity");
+    assert.equal(abortedFetchCalled, false, "pre-aborted signal must not invoke fetch");
+
+    // 7. End-to-end integration through lib/dispatch.mjs (blocked + verified + UnifiedAuditLedger)
+    const dispatchConvoDir = path.join(tmpDir, "dispatch_convo");
+    const dispatchLedgerPath = path.join(tmpDir, "dispatch_audit.jsonl");
+    const wrongPinPath = path.join(tmpDir, "wrong_pins.json");
+    fs.writeFileSync(wrongPinPath, JSON.stringify(wrongPin, null, 2), "utf8");
+
+    const envKeys = [
+      "DIZZY_CHAT_BACKEND",
+      "OPENAI_COMPAT_BASE_URL",
+      "OPENAI_COMPAT_MODEL",
+      "OLLAMA_MODELS",
+      "DIZZY_OLLAMA_PIN_MODE",
+      "DIZZY_OLLAMA_MODEL_PINS_PATH",
+      "DIZZY_CONVERSATION_DIR",
+      "DIZZY_AUDIT_LEDGER_PATH",
+      "DIZZY_CONTEXT_ASSEMBLER_ENABLED",
+    ];
+    const savedEnv = Object.fromEntries(envKeys.map((k) => [k, process.env[k]]));
+    try {
+      process.env.DIZZY_CHAT_BACKEND = "openai_compat";
+      process.env.OPENAI_COMPAT_BASE_URL = "http://127.0.0.1:11434/v1";
+      process.env.OPENAI_COMPAT_MODEL = "qwen2.5-coder:7b";
+      process.env.OLLAMA_MODELS = modelsDir;
+      process.env.DIZZY_OLLAMA_PIN_MODE = "enforced";
+      process.env.DIZZY_OLLAMA_MODEL_PINS_PATH = wrongPinPath;
+      process.env.DIZZY_CONVERSATION_DIR = dispatchConvoDir;
+      process.env.DIZZY_AUDIT_LEDGER_PATH = dispatchLedgerPath;
+      process.env.DIZZY_CONTEXT_ASSEMBLER_ENABLED = "0";
+
+      const dispatchFetchUrls = [];
+      globalThis.fetch = async (url) => {
+        const u = String(url);
+        dispatchFetchUrls.push(u);
+        if (u.endsWith("/api/tags")) {
+          return new Response(JSON.stringify(mockTags), {
+            status: 200,
+            headers: { "content-type": "application/json" },
+          });
+        }
+        return new Response(JSON.stringify({
+          choices: [{ message: { content: "hi from verified dispatch" } }],
+        }), { status: 200, headers: { "content-type": "application/json" } });
+      };
+
+      const blockedDispatch = await handleIncomingMessage({
+        channel: "dashboard_chat",
+        senderId: "operator",
+        conversationId: "weight_gate_blocked_test",
+        trust_zone: "private_self",
+        text: "hello",
+      });
+      assert.equal(blockedDispatch.execution_metadata?.chosen_model, "none:ollama_weight_integrity_blocked");
+      assert.equal(blockedDispatch.execution_metadata?.reason, "no_model_execution:ollama_weight_integrity_blocked");
+      assert.equal(blockedDispatch.execution_metadata?.fallback?.blocked_reason, "ollama_weight_integrity_blocked");
+      assert.equal(
+        blockedDispatch.execution_metadata?.routing_policy?.attempts?.[0]?.error,
+        "ollama_weight_integrity_blocked",
+      );
+      assert.match(blockedDispatch.text, /weight integrity gate/i);
+      assert.equal(
+        dispatchFetchUrls.some((u) => u.includes("/chat/completions")),
+        false,
+        "dispatch must NOT call /chat/completions when weight integrity gate blocks",
+      );
+
+      // Now switch to the valid pinfile and confirm verified dispatch + audit ledger entry
+      process.env.DIZZY_OLLAMA_MODEL_PINS_PATH = pinfilePath;
+      const verifiedDispatch = await handleIncomingMessage({
+        channel: "dashboard_chat",
+        senderId: "operator",
+        conversationId: "weight_gate_verified_test",
+        trust_zone: "private_self",
+        text: "hello",
+      });
+      assert.match(verifiedDispatch.text, /hi from verified dispatch/);
+      assert.equal(
+        dispatchFetchUrls.some((u) => u.endsWith("/v1/chat/completions")),
+        true,
+        "verified dispatch should call /v1/chat/completions",
+      );
+
+      const ledger = new UnifiedAuditLedger({ ledgerPath: dispatchLedgerPath });
+      const verification = ledger.verifyChain();
+      assert.equal(verification.valid, true, "dispatch audit ledger hash-chain must verify");
+      const entries = ledger.readAll();
+      const blockedAudit = entries.find((ev) => ev.event_type === "LOCAL_WEIGHT_INTEGRITY_BLOCKED");
+      const verifiedAudit = entries.find((ev) => ev.event_type === "LOCAL_WEIGHT_INTEGRITY_VERIFIED");
+      assert.ok(blockedAudit, "UnifiedAuditLedger must record LOCAL_WEIGHT_INTEGRITY_BLOCKED");
+      assert.equal(blockedAudit.surface, "routing");
+      assert.match(String(blockedAudit.linked_receipt_sha256 || ""), /^[0-9a-f]{64}$/);
+      assert.ok(verifiedAudit, "UnifiedAuditLedger must record LOCAL_WEIGHT_INTEGRITY_VERIFIED");
+      assert.equal(verifiedAudit.surface, "routing");
+      assert.match(String(verifiedAudit.linked_receipt_sha256 || ""), /^[0-9a-f]{64}$/);
+    } finally {
+      for (const k of envKeys) {
+        if (savedEnv[k] === undefined) delete process.env[k];
+        else process.env[k] = savedEnv[k];
+      }
+    }
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
 } finally {
   fs.rmSync(tmpDir, { recursive: true, force: true });
 }
