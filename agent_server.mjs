@@ -14,6 +14,7 @@ import { assertRuntimeSafetyConfig, getRuntimeSafetyConfig, isLoopbackHost } fro
 import { durableAppendJsonl, redactSecretMaterial } from "./lib/durable_write_policy.mjs";
 import { securityHeaders } from "./lib/security_headers.mjs";
 import { a2aBoundaryGuard, validateA2ASecret, Ed25519TrustStore, sanitizePromptInjection } from "./lib/a2a_boundary_guard.mjs";
+import { A2AReplayWindowStore } from "./lib/a2a_replay_window_store.mjs";
 import {
   A2AMailboxQueue,
   A2A_MESSAGE_SCHEMA,
@@ -1120,7 +1121,17 @@ export async function createRuntime(opts = {}) {
   const eventTriggerRouter = new EventTriggerRouter();
   const operatorInbox = new OperatorInboxStore();
 
-  // Hoist A2A mailbox queue so /health can inspect live queue/lease/DLQ counts
+  // Hoist A2A mailbox queue & persistent replay-nonce window so /health and
+  // /api/a2a/incoming share restart-durable replay protection.
+  const a2aReplayStorePath = opts.a2aReplayStorePath
+    || process.env.DIZZY_A2A_REPLAY_STORE_PATH
+    || path.join(resolvedHitlLedgerDir, "a2a_replay_window.sqlite");
+  const a2aReplayWindowStore = new A2AReplayWindowStore({
+    dbPath: a2aReplayStorePath,
+    backend: opts.a2aReplayStoreBackend || process.env.DIZZY_A2A_REPLAY_STORE_BACKEND || "auto",
+  });
+  cleanupHooks.push(() => a2aReplayWindowStore.close());
+
   const a2aSecret = String(opts.a2aSecret ?? process.env.DIZZY_A2A_SECRET ?? "").trim();
   const a2aTrustStore = opts.a2aTrustStore || (process.env.DIZZY_A2A_TRUST_STORE ? Ed25519TrustStore.fromEnv() : null);
   const a2aSecretValidation = a2aSecret ? validateA2ASecret(a2aSecret) : { ok: false, reason: "DIZZY_A2A_SECRET is required" };
@@ -1130,6 +1141,7 @@ export async function createRuntime(opts = {}) {
     trustStore: a2aTrustStore,
     secretKey: a2aSecretValidation.ok ? a2aSecret : null,
     allowedAlgorithms: opts.a2aAllowedAlgorithms,
+    seenNonces: a2aReplayWindowStore.asEnvelopeSeenNonces(),
   });
 
   app.get("/health", async (req, res) => {
@@ -2037,6 +2049,7 @@ export async function createRuntime(opts = {}) {
           secretKey: a2aSecretValidation.ok ? a2aSecret : null,
           trustStore: a2aTrustStore,
           allowedAlgorithms: opts.a2aAllowedAlgorithms,
+          nonceCache: a2aReplayWindowStore.asIngressNonceCache(),
         }),
         requestBoundaryAuditGuard,
       ]
@@ -2120,7 +2133,11 @@ export async function createRuntime(opts = {}) {
   });
 
   app.get("/api/a2a/mailbox/stats", operatorControlAuthGuard, (req, res) => {
-    res.json({ ok: true, stats: a2aMailboxQueue.getStats() });
+    res.json({
+      ok: true,
+      stats: a2aMailboxQueue.getStats(),
+      replay_window: a2aReplayWindowStore.getStats(),
+    });
   });
 
   app.get("/api/operator/council-bridge-status", operatorDashboardReadAuthGuard, (_req, res) => {
@@ -3171,7 +3188,10 @@ export async function createRuntime(opts = {}) {
     return res.status(500).json({ ok: false, error: "Internal server error" });
   });
 
+  let runtimeClosed = false;
   async function closeRuntime() {
+    if (runtimeClosed) return;
+    runtimeClosed = true;
     for (const close of cleanupHooks.slice().reverse()) {
       try {
         await close();
@@ -3188,6 +3208,9 @@ export async function startServer(opts = {}) {
   const rt = await createRuntime(opts);
   const bindHost = String(opts.bindHost ?? process.env.DIZZY_BIND_HOST ?? "127.0.0.1");
   const server = rt.app.listen(rt.port, bindHost);
+  server.once("close", () => {
+    void rt.close?.();
+  });
   await new Promise((resolve) => server.once("listening", resolve));
   const addr = server.address();
   const boundPort = typeof addr === "object" && addr ? addr.port : rt.port;
