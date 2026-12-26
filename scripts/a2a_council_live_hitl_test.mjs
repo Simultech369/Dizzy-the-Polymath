@@ -635,6 +635,14 @@ try {
     origin: baseUrl2,
   };
   try {
+    // Replaying the exact pre-restart HTTP request (same x-a2a-nonce) must fail closed with 401
+    const replayPreRestartRes = await fetch(`${baseUrl2}/api/a2a/incoming`, {
+      method: "POST",
+      headers: restartReq.headers,
+      body: restartReq.rawBody,
+    });
+    assert.equal(replayPreRestartRes.status, 401, "Exact pre-restart HTTP nonce replay must fail closed with 401 after cold restart");
+
     // Re-sending the same logical message_id with a fresh signed envelope after restart must deduplicate
     const retrySigned = buildSignedA2ARequest(restartPayload, { messageId: restartCorrelationId });
     const retryIngressRes = await fetch(`${baseUrl2}/api/a2a/incoming`, {

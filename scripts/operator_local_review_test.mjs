@@ -286,7 +286,7 @@ try {
     assert.equal(JSON.stringify(step).includes("diff --git"), false, "audit ledger must not store raw diff text");
   }
 } finally {
-  await new Promise((resolve) => runtime.server.close(resolve));
+  await runtime.stop();
   fs.rmSync(tempRuntimeDir, { recursive: true, force: true });
 }
 
