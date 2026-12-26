@@ -588,10 +588,10 @@ testRetrievedContextEscaping();
 function testLocalSkillRegistry() {
   const registry = discoverLocalSkills();
   assert.equal(registry.issues.length, 0, registry.issues.join("; "));
-  assert.equal(registry.skills.length, 27);
-  assert.equal(registry.skills.filter((skill) => skill.status === "active").length, 15);
+  assert.equal(registry.skills.length, 28);
+  assert.equal(registry.skills.filter((skill) => skill.status === "active").length, 18);
   assert.equal(registry.skills.filter((skill) => skill.status === "restricted").length, 1);
-  assert.equal(registry.skills.filter((skill) => skill.status === "standby").length, 11);
+  assert.equal(registry.skills.filter((skill) => skill.status === "standby").length, 9);
   const intakeSkill = registry.skills.find((skill) => skill.name === "skill-intake-review");
   assert.equal(intakeSkill.manifest.version, "1.0.0");
   assert.equal(intakeSkill.manifest.provides, "review-external-skills");
@@ -677,12 +677,21 @@ function testLocalSkillRegistry() {
 
   const explicitStandby = selectLocalSkills("help", {
     trustZone: "private_self",
-    runtimeContext: { skills: ["security-review-stack"] },
+    runtimeContext: { skills: ["api-contract-design"] },
   });
-  assert.deepEqual(explicitStandby.selected.map((skill) => skill.name), ["security-review-stack"]);
+  assert.deepEqual(explicitStandby.selected.map((skill) => skill.name), ["api-contract-design"]);
 
-  const standbyDoesNotAutoLoad = selectLocalSkills("Run a security review and threat model", { trustZone: "private_self" });
-  assert.equal(standbyDoesNotAutoLoad.selected.some((skill) => skill.name === "security-review-stack"), false);
+  const standbyDoesNotAutoLoad = selectLocalSkills("Design an OpenAPI error schema and readiness endpoint", { trustZone: "private_self" });
+  assert.equal(standbyDoesNotAutoLoad.selected.some((skill) => skill.name === "api-contract-design"), false);
+
+  const promotedSecurity = selectLocalSkills("Run a security review and threat model", { trustZone: "private_self" });
+  assert.equal(promotedSecurity.selected.some((skill) => skill.name === "security-review-stack"), true);
+
+  const promotedDiff = selectLocalSkills("Please review diff for security regression and blast radius", { trustZone: "private_self" });
+  assert.equal(promotedDiff.selected.some((skill) => skill.name === "differential-review"), true);
+
+  const weightIntegritySkill = selectLocalSkills("Fix Ollama pin digest mismatch for local gguf weight integrity", { trustZone: "private_self" });
+  assert.equal(weightIntegritySkill.selected.some((skill) => skill.name === "local-model-integrity"), true);
 
   const restrictedDoesNotAutoLoad = selectLocalSkills("Review an external skill marketplace package for supply chain risk", { trustZone: "private_self" });
   assert.equal(restrictedDoesNotAutoLoad.selected.some((skill) => skill.name === "skill-intake-review"), false);

@@ -2161,6 +2161,12 @@ async function loadOperatorInboxAndBudgets() {
       const pressure = healthRes?.daemon_hygiene?.pressure_level || "normal";
       watchdogInd.textContent = `Watchdog: Active (${pressure})`;
     }
+
+    const replayInputEl = document.getElementById("audit-replay-input");
+    const replayResultsEl = document.getElementById("audit-replay-results");
+    if (replayResultsEl && !String(replayInputEl?.value || "").trim()) {
+      runAuditReplay("", null, { scroll: false });
+    }
   } catch (error) {
     if (inboxList) {
       inboxList.innerHTML = summaryCard({
@@ -2242,37 +2248,34 @@ async function resolveOperatorInboxAction(action, resumeToken, button, runId = "
   }
 }
 
-async function runAuditReplay(explicitCorrelationId = null) {
+let auditReplayRequestSeq = 0;
+
+async function runAuditReplay(explicitCorrelationId = null, triggerBtn = null, opts = {}) {
   const input = document.getElementById("audit-replay-input");
   const resultsEl = document.getElementById("audit-replay-results");
   const btn = document.getElementById("btn-run-audit-replay");
   if (!resultsEl) return;
 
+  const reqSeq = ++auditReplayRequestSeq;
+  const shouldScroll = opts.scroll !== undefined ? Boolean(opts.scroll) : explicitCorrelationId !== null;
   const correlationId = explicitCorrelationId !== null
     ? String(explicitCorrelationId).trim()
     : String(input?.value || "").trim();
   if (input && explicitCorrelationId !== null) {
     input.value = correlationId;
-    const replayPanel = resultsEl.closest(".console-panel") || resultsEl;
-    if (typeof replayPanel.scrollIntoView === "function") {
-      const reducedMotion = Boolean(
-        window.matchMedia && window.matchMedia("(prefers-reduced-motion: reduce)").matches
-      );
-      replayPanel.scrollIntoView({ behavior: reducedMotion ? "auto" : "smooth", block: "nearest" });
-    }
-    if (typeof input.focus === "function") {
-      try {
-        input.focus({ preventScroll: true });
-      } catch {
-        // Ignore focus errors in non-interactive environments.
-      }
-    }
   }
 
+  const activeTrigger = triggerBtn && triggerBtn !== btn ? triggerBtn : null;
   setButtonBusy(btn, "Inspecting...");
+  if (activeTrigger) setButtonBusy(activeTrigger, "Inspecting...");
+
   try {
     const querySuffix = correlationId ? `?correlation_id=${encodeURIComponent(correlationId)}` : "";
     const data = await fetchJson(`/api/operator/audit-replay${querySuffix}`);
+    if (reqSeq !== auditReplayRequestSeq) {
+      if (activeTrigger) resetButton(activeTrigger);
+      return;
+    }
     const replay = data?.replay || {};
     const events = Array.isArray(replay.steps)
       ? replay.steps
@@ -2304,15 +2307,41 @@ async function runAuditReplay(explicitCorrelationId = null) {
         ${rawDetails("Inspect raw hash-linked entries", events, false)}
       `;
     }
+    resultsEl.dataset.auditLoaded = "1";
     announceOperatorStatus(`Audit replay loaded ${events.length} events.`);
+
+    if (shouldScroll) {
+      const replayPanel = resultsEl.closest(".console-panel") || resultsEl;
+      if (typeof replayPanel.scrollIntoView === "function") {
+        const reducedMotion = Boolean(
+          window.matchMedia && window.matchMedia("(prefers-reduced-motion: reduce)").matches
+        );
+        replayPanel.scrollIntoView({ behavior: reducedMotion ? "auto" : "smooth", block: "start" });
+      }
+      if (input && typeof input.focus === "function") {
+        try {
+          input.focus({ preventScroll: true });
+        } catch {
+          // Ignore focus errors in non-interactive environments.
+        }
+      }
+    }
+    if (activeTrigger) {
+      flashButtonDone(activeTrigger, `Shown below (${events.length})`);
+    }
   } catch (err) {
-    resultsEl.innerHTML = summaryCard({
-      title: "Replay unavailable",
-      tone: "danger",
-      lines: [formatFetchError(err)],
-    });
+    if (reqSeq === auditReplayRequestSeq) {
+      resultsEl.innerHTML = summaryCard({
+        title: "Replay unavailable",
+        tone: "danger",
+        lines: [formatFetchError(err)],
+      });
+    }
+    if (activeTrigger) resetButton(activeTrigger);
   } finally {
-    resetButton(btn);
+    if (reqSeq === auditReplayRequestSeq) {
+      resetButton(btn);
+    }
   }
 }
 
@@ -2377,7 +2406,7 @@ function initOperatorCenterControls() {
   const replayInput = document.getElementById("audit-replay-input");
   if (replayInput) {
     replayInput.addEventListener("keydown", (ev) => {
-      if (ev.key === "Enter") runAuditReplay();
+      if (ev.key === "Enter" && !replayBtn?.disabled) runAuditReplay();
     });
   }
 
@@ -2437,7 +2466,7 @@ function initOperatorCenterControls() {
       }
       const replayTarget = ev.target.closest("[data-inbox-replay]");
       if (replayTarget) {
-        runAuditReplay(replayTarget.dataset.inboxReplay);
+        runAuditReplay(replayTarget.dataset.inboxReplay, replayTarget);
       }
     });
   }

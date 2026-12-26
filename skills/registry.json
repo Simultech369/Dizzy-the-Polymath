@@ -1,6 +1,6 @@
 {
   "version": 1,
-  "reviewed_at": "2026-06-11",
+  "reviewed_at": "2026-12-26",
   "default_max_selected": 3,
   "default_max_bytes": 6000,
   "skills": {
@@ -89,15 +89,19 @@
       "trigger_terms": ["ci failure", "workflow failed", "build log", "test log", "release failure"]
     },
     "differential-review": {
-      "status": "standby",
+      "status": "active",
       "trigger_terms": ["review diff", "review branch", "review pull request", "security regression", "blast radius"]
     },
     "eval-driven-testing": {
       "status": "standby",
       "trigger_terms": ["eval harness", "agent eval", "prompt eval", "skill regression", "grader"]
     },
+    "local-model-integrity": {
+      "status": "active",
+      "trigger_terms": ["ollama pin", "model pin", "weight integrity", "gguf", "safetensors", "digest mismatch", "layer_digest_unverified", "local model pin"]
+    },
     "security-review-stack": {
-      "status": "standby",
+      "status": "active",
       "trigger_terms": ["security review", "security audit", "scanner triage", "owasp", "threat model"]
     },
     "api-contract-design": {
