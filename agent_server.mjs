@@ -67,6 +67,8 @@ import { OperatorInboxStore } from "./lib/operator_inbox.mjs";
 import {
   dispatchNextA2AToCouncilHitl,
   acknowledgeLinkedA2ALease,
+  createSignedOutboundA2AReceipt,
+  readSignedOutboundA2AReceipts,
 } from "./lib/a2a_council_live_bridge.mjs";
 
 export { pruneExpiredRateLimitBuckets };
@@ -185,6 +187,7 @@ function isDashboardRoute(pathname) {
     || pathname === "/api/operator/inbox"
     || pathname === "/api/operator/inbox/resolve"
     || pathname === "/api/operator/a2a/dispatch-next"
+    || pathname === "/api/operator/a2a/receipts"
     || pathname === "/api/operator/audit-replay"
     || pathname === "/api/operator/budget-status"
     || pathname === "/api/operator/budget-reset"
@@ -1090,10 +1093,20 @@ export async function createRuntime(opts = {}) {
   const unifiedAuditLedger = new UnifiedAuditLedger({
     ledgerPath: opts.auditLedgerPath || process.env.DIZZY_UNIFIED_AUDIT_LEDGER_PATH || "runtime/audit/unified_audit_ledger.jsonl",
   });
+  const resolvedHitlLedgerDir = opts.hitlLedgerDir || process.env.DIZZY_HITL_LEDGER_DIR || "runtime/hitl";
   const hitlApprovalGateway = new HitlApprovalGateway({
-    ledgerDir: opts.hitlLedgerDir || process.env.DIZZY_HITL_LEDGER_DIR || "runtime/hitl",
+    ledgerDir: resolvedHitlLedgerDir,
     secret: opts.hitlSecret || process.env.HITL_GATEWAY_SECRET || (authToken.length >= 16 ? authToken : undefined),
   });
+  const a2aOutboundReceiptsPath = opts.a2aOutboundReceiptsPath
+    || process.env.DIZZY_A2A_OUTBOUND_RECEIPTS_PATH
+    || path.join(resolvedHitlLedgerDir, "a2a_outbound_receipts.jsonl");
+  const a2aOutboundEd25519PrivateKey = opts.a2aOutboundEd25519PrivateKey
+    || process.env.DIZZY_A2A_OUTBOUND_PRIVATE_KEY
+    || null;
+  const a2aOutboundSignerKeyId = opts.a2aOutboundSignerKeyId
+    || process.env.DIZZY_A2A_OUTBOUND_SIGNER_KEY_ID
+    || null;
   const costKillSwitch = new CostKillSwitch({
     maxCostPerRequestUsd: opts.maxCostPerRequestUsd,
     maxCostPerSessionUsd: opts.maxCostPerSessionUsd,
@@ -2195,6 +2208,24 @@ export async function createRuntime(opts = {}) {
     }
   });
 
+  app.get("/api/operator/a2a/receipts", operatorDashboardReadAuthGuard, (req, res) => {
+    res.setHeader("Cache-Control", "no-store");
+    const correlationId = String(req.query?.correlation_id || "").trim();
+    const recipientId = String(req.query?.recipient_id || "").trim();
+    const limit = parsePositiveInt(req.query?.limit, 50);
+    const receipts = readSignedOutboundA2AReceipts({
+      outboxPath: a2aOutboundReceiptsPath,
+      correlationId,
+      recipientId,
+      limit,
+    });
+    return res.json({
+      ok: true,
+      count: receipts.length,
+      receipts,
+    });
+  });
+
   const inboxResolveIdempotency = new Map();
   const INBOX_IDEMPOTENCY_TTL_MS = 15 * 60 * 1000;
   const INBOX_IDEMPOTENCY_MAX_ENTRIES = 500;
@@ -2314,7 +2345,29 @@ export async function createRuntime(opts = {}) {
             unifiedAuditLedger,
           })
           : null;
-        return sendIdempotentJson(200, { ok: true, result: resolved, ...(a2aAck ? { a2a_ack: a2aAck } : {}) });
+        const outboundA2AReceipt = action === "reject"
+          ? createSignedOutboundA2AReceipt({
+            runId: resolved.run_id || null,
+            outcome: "REJECTED_BY_OPERATOR",
+            checkpointId: resolved.checkpoint_id,
+            workflowState: resolved.workflow_state,
+            actorId: String(req.body?.approver_id || "operator_dashboard"),
+            reason: req.body?.reason || null,
+            resolutionReceiptSha256: resolved.resolution_receipt?.resolution_sha256 || null,
+            hitlApprovalGateway,
+            a2aMailboxQueue,
+            unifiedAuditLedger,
+            ed25519PrivateKey: a2aOutboundEd25519PrivateKey,
+            signerKeyId: a2aOutboundSignerKeyId,
+            outboxPath: a2aOutboundReceiptsPath,
+          })
+          : null;
+        return sendIdempotentJson(200, {
+          ok: true,
+          result: resolved,
+          ...(a2aAck ? { a2a_ack: a2aAck } : {}),
+          ...(outboundA2AReceipt ? { outbound_a2a_receipt: outboundA2AReceipt } : {}),
+        });
       }
 
       if (action === "resume") {
@@ -2338,7 +2391,31 @@ export async function createRuntime(opts = {}) {
           a2aMailboxQueue,
           unifiedAuditLedger,
         });
-        return sendIdempotentJson(200, { ok: true, result: resumed, ...(a2aAck ? { a2a_ack: a2aAck } : {}) });
+        const storedCheckpoint = hitlApprovalGateway.checkpoints?.get?.(resumed.checkpoint_id);
+        const outboundA2AReceipt = createSignedOutboundA2AReceipt({
+          runId: resumed.run_id || req.body?.run_id || null,
+          outcome: "APPROVED_AND_RESUMED",
+          checkpointId: resumed.checkpoint_id,
+          workflowState: resumed.workflow_state,
+          actorId: String(req.body?.actor_id || "operator_dashboard"),
+          resolutionReceiptSha256:
+            resumed.resolution_receipt?.resolution_sha256
+            || storedCheckpoint?.resolution?.resolution_sha256
+            || resumed.audit_entry_hash
+            || null,
+          hitlApprovalGateway,
+          a2aMailboxQueue,
+          unifiedAuditLedger,
+          ed25519PrivateKey: a2aOutboundEd25519PrivateKey,
+          signerKeyId: a2aOutboundSignerKeyId,
+          outboxPath: a2aOutboundReceiptsPath,
+        });
+        return sendIdempotentJson(200, {
+          ok: true,
+          result: resumed,
+          ...(a2aAck ? { a2a_ack: a2aAck } : {}),
+          ...(outboundA2AReceipt ? { outbound_a2a_receipt: outboundA2AReceipt } : {}),
+        });
       }
 
       if (action === "answer_question") {

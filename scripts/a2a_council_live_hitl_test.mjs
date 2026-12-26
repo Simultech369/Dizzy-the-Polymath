@@ -14,18 +14,23 @@ import os from "node:os";
 import path from "node:path";
 
 import { startServer } from "../agent_server.mjs";
-import { generateA2ASignature } from "../lib/a2a_boundary_guard.mjs";
+import { generateA2ASignature, Ed25519TrustStore } from "../lib/a2a_boundary_guard.mjs";
 import {
   createA2AMessage,
   signA2AMessageEnvelope,
+  verifyA2AMessageEnvelope,
   A2AMailboxQueue,
 } from "../lib/a2a_mailbox_bridge.mjs";
 import { HitlApprovalGateway } from "../lib/hitl_approval_gateway.mjs";
+import { UnifiedAuditLedger } from "../lib/unified_audit_ledger.mjs";
 import {
   resolveCouncilEngineDir,
   buildBridgeRequestFromSanitizedPayload,
   dispatchNextA2AToCouncilHitl,
+  createSignedOutboundA2AReceipt,
+  readSignedOutboundA2AReceipts,
   A2A_COUNCIL_LIVE_BRIDGE_RECEIPT_SCHEMA,
+  A2A_COMPLETION_RECEIPT_SCHEMA,
 } from "../lib/a2a_council_live_bridge.mjs";
 
 console.log("=== Live Daemon A2A -> CouncilEngine -> Operator Inbox HITL -> Audit Replay Suite ===");
@@ -103,6 +108,149 @@ function buildSignedA2ARequest(payload, { messageId, senderId = "subagent_resear
   assert.equal(req.payload.bounty_task.payout_usd, 0, "Non-bounty task must default payout_usd to 0");
   assert.deepEqual(req.payload.bounty_task.target_files, ["docs/a2a_council_hitl_walkthrough.md"]);
   console.log("  [PASS] 1b. Domain-neutral verification_task wrapper defaults payout_usd to 0.");
+}
+
+// 1c. Unit tests for signed outbound A2A completion/rejection receipts (runs in CI without sibling CouncilEngine)
+{
+  const outboxTmp = fs.mkdtempSync(path.join(os.tmpdir(), "dizzy-a2a-outbound-receipts-"));
+  try {
+    const outboxPath = path.join(outboxTmp, "a2a_outbound_receipts.jsonl");
+    const ledger = new UnifiedAuditLedger({ ledgerPath: path.join(outboxTmp, "audit.jsonl") });
+    const gw = new HitlApprovalGateway({ ledgerDir: outboxTmp, secret: OPERATOR_TOKEN });
+
+    gw.startRun({
+      runId: "a2a_unit_outbound_1",
+      actionType: "a2a_council_verification",
+      actionPayload: {
+        assigned_lane: "SECURITY_REVIEWER",
+        receipt_authority: "rehearsal_receipt",
+        council_receipt_sha256: "a".repeat(64),
+      },
+      context: {
+        a2a_message_id: "a2a_unit_outbound_1",
+        sender_id: "subagent_researcher",
+        recipient_id: "oss_council",
+        trust_zone: "trusted_collaborator",
+      },
+      highStakes: true,
+    });
+    const chk = gw.requestApproval("a2a_unit_outbound_1", { reason: "unit test" });
+
+    // Fail closed when no signing credential is configured
+    const unsignedFail = createSignedOutboundA2AReceipt({
+      runId: "a2a_unit_outbound_1",
+      outcome: "APPROVED_AND_RESUMED",
+      checkpointId: chk.checkpoint.checkpoint_id,
+      workflowState: "resumed",
+      hitlApprovalGateway: gw,
+      unifiedAuditLedger: ledger,
+      outboxPath,
+    });
+    assert.equal(unsignedFail.ok, false);
+    assert.equal(unsignedFail.signed, false);
+    assert.equal(unsignedFail.code, "A2A_SIGNING_KEY_UNAVAILABLE");
+    assert.equal(readSignedOutboundA2AReceipts({ outboxPath }).length, 0, "Failed-closed receipt must not persist to outbox");
+
+    // HMAC-SHA256 signed completion receipt
+    const hmacReceipt = createSignedOutboundA2AReceipt({
+      runId: "a2a_unit_outbound_1",
+      outcome: "APPROVED_AND_RESUMED",
+      checkpointId: chk.checkpoint.checkpoint_id,
+      workflowState: "resumed",
+      actorId: "simul_operator",
+      resolutionReceiptSha256: "b".repeat(64),
+      hitlApprovalGateway: gw,
+      unifiedAuditLedger: ledger,
+      signingSecret: A2A_SECRET,
+      outboxPath,
+    });
+    assert.equal(hmacReceipt.ok, true);
+    assert.equal(hmacReceipt.signed, true);
+    assert.equal(hmacReceipt.schema_version, A2A_COMPLETION_RECEIPT_SCHEMA);
+    assert.equal(hmacReceipt.outcome, "COMPLETED");
+    assert.equal(hmacReceipt.recipient_id, "subagent_researcher");
+    assert.equal(hmacReceipt.sender_id, "oss_council");
+    assert.match(String(hmacReceipt.envelope_sha256 || ""), /^[0-9a-f]{64}$/);
+    const hmacCheck = verifyA2AMessageEnvelope(hmacReceipt.signed_envelope, {
+      secretKey: A2A_SECRET,
+      allowedAlgorithms: ["hmac-sha256"],
+    });
+    assert.equal(hmacCheck.ok, true, `HMAC outbound receipt failed verification: ${hmacCheck.reason}`);
+    assert.equal(hmacCheck.message.payload.outcome, "COMPLETED");
+    assert.equal(hmacCheck.message.payload.council_receipt_sha256, "a".repeat(64));
+    assert.equal(hmacCheck.message.payload.resolution_receipt_sha256, "b".repeat(64));
+
+    // Tampered outbound envelope must fail verification
+    const tampered = structuredClone(hmacReceipt.signed_envelope);
+    tampered.message.payload.outcome = "FORGED";
+    assert.equal(
+      verifyA2AMessageEnvelope(tampered, { secretKey: A2A_SECRET, allowedAlgorithms: ["hmac-sha256"] }).ok,
+      false,
+      "Tampered outbound A2A receipt must fail signature verification",
+    );
+
+    // Ed25519 asymmetric signed rejection receipt with a distinct rotated signer key ID
+    const { publicKey, privateKey } = crypto.generateKeyPairSync("ed25519");
+    const pubPem = publicKey.export({ type: "spki", format: "pem" });
+    const trustStore = new Ed25519TrustStore();
+    trustStore.addKey("oss_council_key_v2", pubPem, {
+      authorized_sender_ids: ["oss_council"],
+      authorized_trust_zones: ["trusted_collaborator"],
+    });
+
+    const edReceipt = createSignedOutboundA2AReceipt({
+      runId: "a2a_unit_outbound_1",
+      outcome: "REJECTED_BY_OPERATOR",
+      checkpointId: chk.checkpoint.checkpoint_id,
+      workflowState: "rejected",
+      actorId: "simul_operator",
+      reason: "Rejected during unit check",
+      hitlApprovalGateway: gw,
+      unifiedAuditLedger: ledger,
+      ed25519PrivateKey: privateKey,
+      signerKeyId: "oss_council_key_v2",
+      outboxPath,
+    });
+    assert.equal(edReceipt.ok, true);
+    assert.equal(edReceipt.signed, true);
+    assert.equal(edReceipt.outcome, "REJECTED");
+    assert.equal(edReceipt.signature_algorithm, "ed25519");
+    assert.equal(edReceipt.signer_key_id, "oss_council_key_v2");
+    assert.match(String(edReceipt.envelope_sha256 || ""), /^[0-9a-f]{64}$/);
+    const edCheck = verifyA2AMessageEnvelope(edReceipt.signed_envelope, {
+      trustStore,
+      allowedAlgorithms: ["ed25519"],
+    });
+    assert.equal(edCheck.ok, true, `Ed25519 outbound receipt failed verification: ${edCheck.reason}`);
+    assert.equal(edCheck.message.payload.reason, "Rejected during unit check");
+
+    // Malformed Ed25519 key must fail closed without throwing
+    const badKeyFail = createSignedOutboundA2AReceipt({
+      runId: "a2a_unit_outbound_1",
+      outcome: "REJECTED_BY_OPERATOR",
+      checkpointId: chk.checkpoint.checkpoint_id,
+      workflowState: "rejected",
+      hitlApprovalGateway: gw,
+      unifiedAuditLedger: ledger,
+      ed25519PrivateKey: "not-a-valid-pem-key",
+      signerKeyId: "oss_council_key_v2",
+      outboxPath,
+    });
+    assert.equal(badKeyFail.ok, false);
+    assert.equal(badKeyFail.signed, false);
+    assert.equal(badKeyFail.code, "A2A_SIGNING_FAILED");
+
+    const persisted = readSignedOutboundA2AReceipts({
+      outboxPath,
+      correlationId: "a2a_unit_outbound_1",
+      recipientId: "subagent_researcher",
+    });
+    assert.equal(persisted.length, 2);
+    assert.equal(ledger.verifyChain().valid, true);
+    console.log("  [PASS] 1c. Signed outbound A2A completion/rejection receipts verified (HMAC-SHA256, Ed25519, tamper rejection, fail-closed without key).");
+  } finally {
+    fs.rmSync(outboxTmp, { recursive: true, force: true });
+  }
 }
 
 const councilDir = resolveCouncilEngineDir();
@@ -271,7 +419,36 @@ try {
   const resumeJson = await resumeRes.json();
   assert.equal(resumeRes.status, 200);
   assert.equal(resumeJson.result.workflow_state, "resumed");
-  console.log("  [PASS] 2e. Operator approved + resumed checkpoint cleanly (lease already retired on handoff).");
+  assert.equal(resumeJson.outbound_a2a_receipt?.ok, true, "Resume must emit signed outbound A2A completion receipt");
+  assert.equal(resumeJson.outbound_a2a_receipt?.signed, true);
+  assert.equal(resumeJson.outbound_a2a_receipt?.outcome, "COMPLETED");
+  assert.equal(resumeJson.outbound_a2a_receipt?.recipient_id, "subagent_researcher");
+  const verifiedCompletionEnv = verifyA2AMessageEnvelope(resumeJson.outbound_a2a_receipt.signed_envelope, {
+    secretKey: A2A_SECRET,
+    allowedAlgorithms: ["hmac-sha256"],
+  });
+  assert.equal(verifiedCompletionEnv.ok, true, `Completion envelope invalid: ${verifiedCompletionEnv.reason}`);
+  assert.equal(verifiedCompletionEnv.message.parent_task_id, correlationId);
+  assert.match(
+    String(verifiedCompletionEnv.message.payload.resolution_receipt_sha256 || ""),
+    /^[0-9a-f]{64}$/,
+    "Live resume outbound receipt must carry a 64-hex resolution_receipt_sha256",
+  );
+  console.log("  [PASS] 2e. Operator approved + resumed checkpoint cleanly and issued signed outbound A2A completion receipt.");
+
+  // 2g2. Unauthenticated GET /api/operator/a2a/receipts fails closed with 401; authenticated returns persisted signed receipt
+  const unauthReceiptsRes = await fetch(`${baseUrl}/api/operator/a2a/receipts`);
+  assert.equal(unauthReceiptsRes.status, 401, "Expected 401 for unauthenticated /api/operator/a2a/receipts");
+  const receiptsRes = await fetch(
+    `${baseUrl}/api/operator/a2a/receipts?correlation_id=${encodeURIComponent(correlationId)}`,
+    { headers: { authorization: `Bearer ${OPERATOR_TOKEN}` } }
+  );
+  const receiptsJson = await receiptsRes.json();
+  assert.equal(receiptsRes.status, 200);
+  assert.equal(receiptsJson.ok, true);
+  assert.equal(receiptsJson.count, 1);
+  assert.equal(receiptsJson.receipts[0].outcome, "COMPLETED");
+  assert.equal(receiptsJson.receipts[0].receipt_sha256, resumeJson.outbound_a2a_receipt.receipt_sha256);
 
   // 2h. Verify single unbroken hash-chained trace in /api/operator/audit-replay
   const replayRes = await fetch(
@@ -292,6 +469,7 @@ try {
     "A2A_ENVELOPE_ACKNOWLEDGED",
     "CHECKPOINT_APPROVED",
     "CHECKPOINT_RESUMED",
+    "A2A_COMPLETION_RECEIPT_ISSUED",
   ];
   const positions = expectedOrder.map((t) => eventTypes.indexOf(t));
   assert.ok(positions.every((p) => p >= 0), `Missing replay events: ${JSON.stringify(eventTypes)}`);
@@ -345,7 +523,26 @@ try {
   const rejectJson = await rejectRes.json();
   assert.equal(rejectRes.status, 200);
   assert.equal(rejectJson.result.workflow_state, "rejected");
-  console.log("  [PASS] 3. Operator rejection transitions to rejected cleanly.");
+  assert.equal(rejectJson.outbound_a2a_receipt?.ok, true, "Rejection must emit signed outbound A2A rejection receipt");
+  assert.equal(rejectJson.outbound_a2a_receipt?.signed, true);
+  assert.equal(rejectJson.outbound_a2a_receipt?.outcome, "REJECTED");
+  const verifiedRejectionEnv = verifyA2AMessageEnvelope(rejectJson.outbound_a2a_receipt.signed_envelope, {
+    secretKey: A2A_SECRET,
+    allowedAlgorithms: ["hmac-sha256"],
+  });
+  assert.equal(verifiedRejectionEnv.ok, true, `Rejection envelope invalid: ${verifiedRejectionEnv.reason}`);
+  assert.equal(verifiedRejectionEnv.message.payload.reason, "Out of current sprint scope");
+  const rejectReplay = await (
+    await fetch(`${baseUrl}/api/operator/audit-replay?correlation_id=${encodeURIComponent(rejectCorrelationId)}`, {
+      headers: { authorization: `Bearer ${OPERATOR_TOKEN}` },
+    })
+  ).json();
+  assert.equal(rejectReplay.replay.chain_verified, true);
+  assert.ok(
+    rejectReplay.replay.steps.some((ev) => ev.event_type === "A2A_REJECTION_RECEIPT_ISSUED"),
+    "Expected A2A_REJECTION_RECEIPT_ISSUED in rejection audit replay",
+  );
+  console.log("  [PASS] 3. Operator rejection transitions to rejected and emits signed outbound A2A rejection receipt.");
 
   // 4. Test D (Poison-pill dead-lettering): disallowed testCommand must dead-letter and NOT head-of-line block
   const poisonId = `a2a_poison_cmd_${Date.now()}`;
@@ -483,6 +680,20 @@ try {
     const res2Json = await res2.json();
     assert.equal(res2.status, 200);
     assert.equal(res2Json.result.workflow_state, "resumed");
+    assert.equal(res2Json.outbound_a2a_receipt?.ok, true, "Cold-restarted resume must still emit signed outbound A2A receipt");
+    assert.equal(res2Json.outbound_a2a_receipt?.outcome, "COMPLETED");
+
+    // Verify previously persisted outbound receipts survive daemon cold restart
+    const persistedReceiptsAfterRestart = await (
+      await fetch(`${baseUrl2}/api/operator/a2a/receipts?recipient_id=subagent_researcher`, {
+        headers: { authorization: `Bearer ${OPERATOR_TOKEN}` },
+      })
+    ).json();
+    assert.equal(persistedReceiptsAfterRestart.ok, true);
+    assert.ok(
+      persistedReceiptsAfterRestart.count >= 3,
+      `Expected >= 3 persisted outbound receipts across restart, got ${persistedReceiptsAfterRestart.count}`,
+    );
 
     const replay2 = await (
       await fetch(`${baseUrl2}/api/operator/audit-replay?correlation_id=${encodeURIComponent(restartCorrelationId)}`, {
