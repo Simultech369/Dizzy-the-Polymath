@@ -40,15 +40,31 @@ export function sha256Hex(value) {
 }
 
 /**
+ * Converts a non-negative token atomic BigInt into exact integer micro-USD BigInt
+ * using ceiling division when decimals > 6 so non-zero spend never rounds down to 0n.
+ */
+export function atomicToMicroUsd(atomicAmount, decimals = 6) {
+  if (typeof atomicAmount !== "bigint" || atomicAmount < 0n) {
+    throw new Error("atomicAmount must be a non-negative BigInt.");
+  }
+  if (!Number.isInteger(decimals) || decimals < 0 || decimals > 36) {
+    throw new Error("decimals must be an integer between 0 and 36.");
+  }
+  if (atomicAmount === 0n) return 0n;
+  if (decimals <= 6) {
+    return atomicAmount * 10n ** BigInt(6 - decimals);
+  }
+  const scale = 10n ** BigInt(decimals - 6);
+  return (atomicAmount + scale - 1n) / scale;
+}
+
+/**
  * Strictly parses a non-negative USD value into exact integer micro-USD BigInt
  * (1 USD = 1_000_000n, matching 6-decimal USDC atomic units).
- * Rejects booleans, null, empty strings, NaN, Infinity, objects, and negatives.
+ * Rejects booleans, null, empty strings, NaN, Infinity, objects, BigInt (use
+ * explicit `*Micros` fields instead to avoid 1,000,000x unit ambiguity), and negatives.
  */
 export function parseUsdToMicros(raw, fieldName = "costUsd") {
-  if (typeof raw === "bigint") {
-    if (raw < 0n) throw new Error(`${fieldName} must be non-negative.`);
-    return raw;
-  }
   if (typeof raw === "number") {
     if (!Number.isFinite(raw) || raw < 0) {
       throw new Error(`${fieldName} must be a non-negative finite number.`);
@@ -65,7 +81,14 @@ export function parseUsdToMicros(raw, fieldName = "costUsd") {
     const roundUp = fracPart.length > 6 && Number(fracPart[6]) >= 5 ? 1n : 0n;
     return BigInt(wholePart) * MICRO_USD_SCALE + BigInt(padded) + roundUp;
   }
-  throw new Error(`${fieldName} must be a non-negative finite number or decimal string.`);
+  throw new Error(`${fieldName} must be a non-negative finite USD number or decimal string.`);
+}
+
+function parseExplicitMicros(raw, fieldName = "costMicros") {
+  if (typeof raw !== "bigint" || raw < 0n) {
+    throw new Error(`${fieldName} must be a non-negative BigInt.`);
+  }
+  return raw;
 }
 
 export function microsToUsdNumber(micros) {
@@ -161,13 +184,16 @@ export class CostKillSwitch {
     return { ...body, evidence_sha256: sha256Hex(body) };
   }
 
-  _evaluatePreflight(rawEstimatedCost, sessionId, now, { reserve = false } = {}) {
+  _evaluatePreflight(rawEstimatedCost, rawEstimatedMicros, sessionId, now, { reserve = false } = {}) {
     const timestamp = isoNow(now ?? this.now);
     const nowMs = Date.parse(timestamp);
 
     let estMicros;
     try {
-      estMicros = parseUsdToMicros(rawEstimatedCost, "estimatedCostUsd");
+      estMicros =
+        rawEstimatedMicros !== undefined
+          ? parseExplicitMicros(rawEstimatedMicros, "estimatedCostMicros")
+          : parseUsdToMicros(rawEstimatedCost, "estimatedCostUsd");
     } catch (err) {
       const receipt = this._buildReceipt({
         status: "BLOCKED",
@@ -241,26 +267,30 @@ export class CostKillSwitch {
     return { allowed: true, state: this.state, reason: "within_limits", receipt, reservationId };
   }
 
-  checkPreflight({ estimatedCostUsd = 0, sessionId = "default_session", now = null } = {}) {
-    return this._evaluatePreflight(estimatedCostUsd, sessionId, now, { reserve: false });
+  checkPreflight({ estimatedCostUsd = 0, estimatedCostMicros = undefined, sessionId = "default_session", now = null } = {}) {
+    return this._evaluatePreflight(estimatedCostUsd, estimatedCostMicros, sessionId, now, { reserve: false });
   }
 
   /**
    * Atomically validates limits AND reserves estimated budget in memory before async I/O,
    * eliminating concurrent Promise.all overspend races.
    */
-  reserveSpend({ estimatedCostUsd = 0, sessionId = "default_session", now = null } = {}) {
-    return this._evaluatePreflight(estimatedCostUsd, sessionId, now, { reserve: true });
+  reserveSpend({ estimatedCostUsd = 0, estimatedCostMicros = undefined, sessionId = "default_session", now = null } = {}) {
+    return this._evaluatePreflight(estimatedCostUsd, estimatedCostMicros, sessionId, now, { reserve: true });
   }
 
-  settleReservation(reservationId, { actualCostUsd = undefined, now = null } = {}) {
+  settleReservation(reservationId, { actualCostUsd = undefined, actualCostMicros = undefined, now = null } = {}) {
     const entry = this.reservations.get(reservationId);
     if (!entry) {
       throw new Error(`Unknown or already-settled reservation '${reservationId}'.`);
     }
     this.reservations.delete(reservationId);
     const settledMicros =
-      actualCostUsd !== undefined ? parseUsdToMicros(actualCostUsd, "actualCostUsd") : entry.reservedMicros;
+      actualCostMicros !== undefined
+        ? parseExplicitMicros(actualCostMicros, "actualCostMicros")
+        : actualCostUsd !== undefined
+          ? parseUsdToMicros(actualCostUsd, "actualCostUsd")
+          : entry.reservedMicros;
     return this._commitSpendMicros(settledMicros, entry.sessionId, now);
   }
 
@@ -301,8 +331,11 @@ export class CostKillSwitch {
     });
   }
 
-  recordSpend({ actualCostUsd = 0, sessionId = "default_session", now = null } = {}) {
-    const costMicros = parseUsdToMicros(actualCostUsd, "actualCostUsd");
+  recordSpend({ actualCostUsd = 0, actualCostMicros = undefined, sessionId = "default_session", now = null } = {}) {
+    const costMicros =
+      actualCostMicros !== undefined
+        ? parseExplicitMicros(actualCostMicros, "actualCostMicros")
+        : parseUsdToMicros(actualCostUsd, "actualCostUsd");
     return this._commitSpendMicros(costMicros, sessionId, now);
   }
 

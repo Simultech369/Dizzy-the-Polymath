@@ -1,4 +1,4 @@
-import { CostKillSwitch, sha256Hex } from "./cost_kill_switch.mjs";
+import { CostKillSwitch, atomicToMicroUsd, sha256Hex } from "./cost_kill_switch.mjs";
 import { RunawayExecutionWatchdog } from "./runaway_watchdog.mjs";
 import { createX402GuardFetch } from "./x402_guard.mjs";
 
@@ -301,9 +301,9 @@ export function wrapViemWalletClient(walletClient, controlPlane, opts = {}) {
 
   function reserveTokenCostOrBlock(method, atomicAmount) {
     if (!controlPlane.costKillSwitch) return null;
-    const usdEst = Number(atomicAmount) / 10 ** tokenDecimals;
+    const estMicros = atomicToMicroUsd(atomicAmount, tokenDecimals);
     const res = controlPlane.costKillSwitch.reserveSpend({
-      estimatedCostUsd: usdEst,
+      estimatedCostMicros: estMicros,
       sessionId: controlPlane.sessionId,
     });
     if (!res.allowed) {
@@ -315,6 +315,13 @@ export function wrapViemWalletClient(walletClient, controlPlane, opts = {}) {
 
   return new Proxy(walletClient, {
     get(target, prop, receiver) {
+      if (prop === "account" && !allowedEscapeHatches.has("account")) {
+        if (target.account && typeof target.account === "object" && typeof target.account.address === "string") {
+          return Object.freeze({ address: target.account.address });
+        }
+        block("account", "direct unguarded wallet account access disabled by default");
+      }
+
       if (typeof prop === "string" && BLOCKED_WALLET_ESCAPE_HATCHES.has(prop) && !allowedEscapeHatches.has(prop)) {
         if (typeof target[prop] === "function") {
           return async () => block(prop, "unguarded wallet escape hatch disabled by default");
@@ -368,6 +375,11 @@ export function wrapViemWalletClient(walletClient, controlPlane, opts = {}) {
             let recipientArg;
             let amountArg;
             if (fnLower === "transferfrom" || fnLower === "transferwithauthorization" || fnLower === "receivewithauthorization") {
+              recipientArg = args[1];
+              amountArg = args[2];
+            } else if (fnLower === "approve" && args.length >= 4) {
+              // Permit2 approve(token, spender, amount, expiration)
+              assertContractAllowed("writeContract", args[0]);
               recipientArg = args[1];
               amountArg = args[2];
             } else {
@@ -427,12 +439,15 @@ export function wrapViemWalletClient(walletClient, controlPlane, opts = {}) {
           }
 
           const msg = typedData.message || {};
+          if (allowedContracts && msg.permitted?.token) {
+            assertContractAllowed("signTypedData", msg.permitted.token);
+          }
           const rawVal = msg.value ?? msg.amount ?? msg.details?.amount ?? msg.permitted?.amount;
           const authVal = parseOrBlockBigInt("signTypedData", rawVal, `${primaryType}.value`);
           if (authVal > maxTokenAmountAtomic) {
             block("signTypedData", `${primaryType} value ${authVal} exceeds cap ${maxTokenAmountAtomic}`);
           }
-          const recipient = msg.to ?? msg.spender;
+          const recipient = msg.to ?? msg.witness?.to ?? msg.spender;
           assertRecipientAllowed("signTypedData", recipient);
 
           if (controlPlane.watchdog) {

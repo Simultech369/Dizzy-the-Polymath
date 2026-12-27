@@ -4,6 +4,7 @@ export {
   MICRO_USD_SCALE,
   DEFAULT_COST_LIMITS,
   CostKillSwitch,
+  atomicToMicroUsd,
   parseUsdToMicros,
   microsToUsdNumber,
   sha256Hex,

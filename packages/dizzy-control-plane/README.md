@@ -15,7 +15,7 @@ Autonomous agents holding on-chain wallets fail in predictable ways:
 
 - **`CostKillSwitch`** (`src/cost_kill_switch.mjs`): Fail-closed per-request, per-session, and rolling 1-hour USD caps.
 - **`RunawayExecutionWatchdog`** (`src/runaway_watchdog.mjs`): Halts identical action spinning, `A -> B -> A -> B` cyclic thrashing, zero-progress stagnation, and hard step ceilings.
-- **Native x402 v2 Payment Guard** (`src/x402_guard.mjs`): Decodes `PAYMENT-REQUIRED` (including `extensions.bazaar`) and `PAYMENT-RESPONSE`, enforces canonical Base Mainnet/Sepolia USDC allowlists, payee allowlists, atomic spend caps, and `CostKillSwitch` + `RunawayExecutionWatchdog` checks **before** invoking your x402 signer.
+- **Native x402 v2 Payment Guard** (`src/x402_guard.mjs`): Decodes `PAYMENT-REQUIRED` (including `extensions.bazaar`), `PAYMENT-SIGNATURE` (EIP-3009 `authorization` and `@x402/evm` Permit2 `permit2Authorization`), and `PAYMENT-RESPONSE` / `X-PAYMENT-RESPONSE`; enforces canonical Base Mainnet/Sepolia USDC allowlists, payee allowlists, exact BigInt spend caps, and `CostKillSwitch` + `RunawayExecutionWatchdog` checks **before** invoking your x402 signer or transmitting signed headers.
 - **Drop-In Adapters** (`src/adapters.mjs`):
   - `wrapAgentKitActionProvider()` — Coinbase AgentKit
   - `wrapLangChainTool()` — LangChain tools
@@ -24,6 +24,7 @@ Autonomous agents holding on-chain wallets fail in predictable ways:
 ## Quick Start (x402 v2 Guard on Base Mainnet)
 
 ```js
+import { wrapFetchWithPayment } from "@x402/fetch";
 import { createControlPlane, BASE_MAINNET_NETWORK } from "@simultech369/dizzy-control-plane";
 
 const controlPlane = createControlPlane({
@@ -34,7 +35,7 @@ const controlPlane = createControlPlane({
 
 const safeX402Fetch = controlPlane.guardX402Fetch({
   // TOCTOU-free single-request lifecycle: guard rewrites 402 to the single approved option
-  // and verifies the outbound PAYMENT-SIGNATURE before transmission
+  // and verifies outbound PAYMENT-SIGNATURE (both Request.headers and init.headers) before transmission
   createPayerFetch: (innerFetch) => wrapFetchWithPayment(innerFetch, x402Client),
   policy: {
     allowedNetworks: [BASE_MAINNET_NETWORK],
@@ -43,10 +44,10 @@ const safeX402Fetch = controlPlane.guardX402Fetch({
   },
 });
 
-const res = await safeX402Fetch("https://ai-shield-gateway-7zlt.onrender.com/v1/verify-deposit", {
+const res = await safeX402Fetch("https://api.example.com/paid-endpoint", {
   method: "POST",
   headers: { "Content-Type": "application/json" },
-  body: JSON.stringify({ /* ... */ }),
+  body: JSON.stringify({ query: "example" }),
 });
 ```
 
@@ -62,4 +63,4 @@ npm test
 
 ## License
 
-MIT
+ISC

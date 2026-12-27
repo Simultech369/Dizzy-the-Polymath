@@ -1,4 +1,4 @@
-import { sha256Hex } from "./cost_kill_switch.mjs";
+import { atomicToMicroUsd, microsToUsdNumber, sha256Hex } from "./cost_kill_switch.mjs";
 
 export const X402_PAYMENT_GUARD_RECEIPT_SCHEMA = "dizzy.x402_payment_guard_receipt.v1";
 
@@ -162,8 +162,9 @@ export function inspectX402Challenge(paymentRequired, policy = {}) {
     reasons.push("no_policy_compliant_x402_option");
   }
 
-  const estimatedUsd =
-    selectedAmountAtomic !== null ? Number(selectedAmountAtomic) / 10 ** assetDecimals : 0;
+  const estimatedMicros =
+    selectedAmountAtomic !== null ? atomicToMicroUsd(selectedAmountAtomic, assetDecimals) : 0n;
+  const estimatedUsd = microsToUsdNumber(estimatedMicros);
 
   const allowed = reasons.length === 0 && selected !== null;
   const receiptBody = {
@@ -173,6 +174,7 @@ export function inspectX402Challenge(paymentRequired, policy = {}) {
     verdict: allowed ? "ALLOW" : "BLOCKED",
     has_bazaar_extension: hasBazaar,
     selected_option: selected,
+    estimated_micro_usd: estimatedMicros.toString(),
     estimated_usd: Number(estimatedUsd.toFixed(6)),
     reasons,
   };
@@ -181,6 +183,7 @@ export function inspectX402Challenge(paymentRequired, policy = {}) {
     allowed,
     selected,
     matchedRawOption,
+    estimatedMicros,
     estimatedUsd,
     hasBazaar,
     reasons,
@@ -191,32 +194,68 @@ export function inspectX402Challenge(paymentRequired, policy = {}) {
 /**
  * Verifies an outbound x402 `PAYMENT-SIGNATURE` / `X-PAYMENT` payload matches the
  * exact previously-approved option before the signed authorization leaves the process.
+ * Supports both EIP-3009 (`payload.authorization`) and `@x402/evm` Permit2
+ * (`payload.permit2Authorization`), and fails closed if network, asset, or signed
+ * authorization terms are missing.
  */
 export function verifyOutboundPaymentSignature(sigPayload, approvedOption) {
   if (!sigPayload || typeof sigPayload !== "object") {
     return { ok: false, reason: "malformed_payment_signature" };
   }
-  const accepted = sigPayload.accepted || {};
-  const auth = sigPayload.payload?.authorization || {};
+  const accepted = sigPayload.accepted && typeof sigPayload.accepted === "object" ? sigPayload.accepted : {};
+  const payload = sigPayload.payload && typeof sigPayload.payload === "object" ? sigPayload.payload : {};
 
   const sigNetwork = String(accepted.network || sigPayload.network || "").trim().toLowerCase();
-  const sigAsset = String(accepted.asset || "").trim().toLowerCase();
-  const sigPayTo = String(auth.to || accepted.payTo || "").trim().toLowerCase();
-  const sigAmount = parseAtomic(auth.value ?? accepted.amount ?? accepted.maxAmountRequired);
+  const sigAsset = String(accepted.asset || payload.permit2Authorization?.permitted?.token || "").trim().toLowerCase();
 
-  if (sigNetwork && sigNetwork !== approvedOption.network) {
-    return { ok: false, reason: `network_mismatch (${sigNetwork} != ${approvedOption.network})` };
+  if (!sigNetwork || sigNetwork !== approvedOption.network) {
+    return { ok: false, reason: `network_mismatch (${sigNetwork || "missing"} != ${approvedOption.network})` };
   }
-  if (sigAsset && sigAsset !== approvedOption.asset) {
-    return { ok: false, reason: `asset_mismatch (${sigAsset} != ${approvedOption.asset})` };
+  if (!sigAsset || sigAsset !== approvedOption.asset) {
+    return { ok: false, reason: `asset_mismatch (${sigAsset || "missing"} != ${approvedOption.asset})` };
   }
-  if (!sigPayTo || sigPayTo !== approvedOption.payTo) {
-    return { ok: false, reason: `payee_mismatch (${sigPayTo || "missing"} != ${approvedOption.payTo})` };
-  }
+
   const maxApproved = parseAtomic(approvedOption.amountAtomic);
-  if (sigAmount === null || maxApproved === null || sigAmount > maxApproved) {
-    return { ok: false, reason: `amount_exceeds_approved (${sigAmount} > ${maxApproved})` };
+  if (maxApproved === null) {
+    return { ok: false, reason: "invalid_approved_amount" };
   }
+
+  const eip3009Auth = payload.authorization && typeof payload.authorization === "object" ? payload.authorization : null;
+  const permit2Auth =
+    payload.permit2Authorization && typeof payload.permit2Authorization === "object"
+      ? payload.permit2Authorization
+      : null;
+
+  if (!eip3009Auth && !permit2Auth) {
+    return { ok: false, reason: "missing_signed_authorization_payload" };
+  }
+
+  if (eip3009Auth) {
+    const sigPayTo = String(eip3009Auth.to || "").trim().toLowerCase();
+    const sigAmount = parseAtomic(eip3009Auth.value);
+    if (!sigPayTo || sigPayTo !== approvedOption.payTo) {
+      return { ok: false, reason: `payee_mismatch (${sigPayTo || "missing"} != ${approvedOption.payTo})` };
+    }
+    if (sigAmount === null || sigAmount > maxApproved) {
+      return { ok: false, reason: `amount_exceeds_approved (${sigAmount} > ${maxApproved})` };
+    }
+  }
+
+  if (permit2Auth) {
+    const p2Token = String(permit2Auth.permitted?.token || "").trim().toLowerCase();
+    const p2To = String(permit2Auth.witness?.to || "").trim().toLowerCase();
+    const p2Amount = parseAtomic(permit2Auth.permitted?.amount);
+    if (!p2Token || p2Token !== approvedOption.asset) {
+      return { ok: false, reason: `permit2_asset_mismatch (${p2Token || "missing"} != ${approvedOption.asset})` };
+    }
+    if (!p2To || p2To !== approvedOption.payTo) {
+      return { ok: false, reason: `permit2_payee_mismatch (${p2To || "missing"} != ${approvedOption.payTo})` };
+    }
+    if (p2Amount === null || p2Amount > maxApproved) {
+      return { ok: false, reason: `permit2_amount_exceeds_approved (${p2Amount} > ${maxApproved})` };
+    }
+  }
+
   return { ok: true, reason: "signature_matches_approved_option" };
 }
 
@@ -309,7 +348,7 @@ export function createX402GuardFetch({
     let reservationId = null;
     if (costKillSwitch) {
       const reserve = costKillSwitch.reserveSpend({
-        estimatedCostUsd: inspection.estimatedUsd,
+        estimatedCostMicros: inspection.estimatedMicros,
         sessionId,
       });
       if (!reserve.allowed) {
@@ -325,17 +364,31 @@ export function createX402GuardFetch({
     return { paymentRequired, inspection, reservationId };
   }
 
+  function decodeSettlementFromResponse(res) {
+    try {
+      const rawSettle =
+        getHeaderCaseInsensitive(res?.headers, "payment-response") ||
+        getHeaderCaseInsensitive(res?.headers, "x-payment-response");
+      return rawSettle ? decodePaymentResponseHeader(rawSettle) : null;
+    } catch {
+      return null;
+    }
+  }
+
   // Preferred zero-TOCTOU mode: single request lifecycle via createPayerFetch(guardedInnerFetch)
   if (typeof createPayerFetch === "function") {
     return async function guardedX402Fetch(url, init = {}) {
       const targetUrl = typeof url === "string" ? url : String(url?.url || url);
-      const method = String(init?.method || "GET").toUpperCase();
+      const method = String(init?.method || (typeof url === "object" && url?.method) || "GET").toUpperCase();
       let pendingApproval = null;
 
       const guardedInnerFetch = async (innerUrl, innerInit = {}) => {
+        const innerReqHeaders = typeof innerUrl === "object" && innerUrl !== null ? innerUrl.headers : null;
         const outboundSigRaw =
           getHeaderCaseInsensitive(innerInit?.headers, "payment-signature") ||
-          getHeaderCaseInsensitive(innerInit?.headers, "x-payment");
+          getHeaderCaseInsensitive(innerReqHeaders, "payment-signature") ||
+          getHeaderCaseInsensitive(innerInit?.headers, "x-payment") ||
+          getHeaderCaseInsensitive(innerReqHeaders, "x-payment");
 
         // Signed retry path: verify outbound signature BEFORE sending to network
         if (outboundSigRaw) {
@@ -350,6 +403,7 @@ export function createX402GuardFetch({
             decodedSig = decodePaymentSignatureHeader(outboundSigRaw);
           } catch (err) {
             if (costKillSwitch && reservationId) costKillSwitch.releaseReservation(reservationId);
+            pendingApproval = null;
             throw new X402GuardError(`Blocked malformed outbound PAYMENT-SIGNATURE: ${err.message}`, {
               code: "X402_MALFORMED_SIGNATURE",
             });
@@ -357,6 +411,7 @@ export function createX402GuardFetch({
           const sigCheck = verifyOutboundPaymentSignature(decodedSig, inspection.selected);
           if (!sigCheck.ok) {
             if (costKillSwitch && reservationId) costKillSwitch.releaseReservation(reservationId);
+            pendingApproval = null;
             const receipt = {
               schema_version: X402_PAYMENT_GUARD_RECEIPT_SCHEMA,
               timestamp: new Date().toISOString(),
@@ -379,27 +434,20 @@ export function createX402GuardFetch({
             // Network error/timeout AFTER sending signed authorization: commit reserved spend conservatively
             // so timeout cannot be exploited for double-spend retries.
             if (costKillSwitch && reservationId) {
-              costKillSwitch.settleReservation(reservationId, { actualCostUsd: inspection.estimatedUsd });
+              costKillSwitch.settleReservation(reservationId, { actualCostMicros: inspection.estimatedMicros });
             }
             pendingApproval = null;
             throw netErr;
           }
 
-          let settlement = null;
-          try {
-            const rawSettle =
-              paidRes.headers?.get?.("payment-response") || paidRes.headers?.get?.("PAYMENT-RESPONSE");
-            if (rawSettle) settlement = decodePaymentResponseHeader(rawSettle);
-          } catch {
-            settlement = null;
-          }
+          const settlement = decodeSettlementFromResponse(paidRes);
 
           if (costKillSwitch && reservationId) {
             if (paidRes.status === 402 && settlement?.success !== true) {
               // Explicitly rejected unpaid by server before settlement
               costKillSwitch.releaseReservation(reservationId);
             } else {
-              costKillSwitch.settleReservation(reservationId, { actualCostUsd: inspection.estimatedUsd });
+              costKillSwitch.settleReservation(reservationId, { actualCostMicros: inspection.estimatedMicros });
             }
           }
           pendingApproval = null;
@@ -425,6 +473,12 @@ export function createX402GuardFetch({
           return res;
         }
 
+        if (pendingApproval !== null) {
+          throw new X402GuardError("Blocked unexpected second unsigned 402 challenge within one payment lifecycle.", {
+            code: "X402_UNEXPECTED_SECOND_402",
+          });
+        }
+
         pendingApproval = await inspectAndReserve402(res, targetUrl, method);
 
         // Pin the 402 response so the wrapped x402 client can ONLY sign the single approved option
@@ -433,6 +487,9 @@ export function createX402GuardFetch({
           accepts: [pendingApproval.inspection.matchedRawOption],
         };
         const headers = new Headers(res.headers);
+        headers.delete("content-length");
+        headers.delete("content-encoding");
+        headers.set("content-type", "application/json");
         headers.set("PAYMENT-REQUIRED", Buffer.from(JSON.stringify(pinnedPayload), "utf8").toString("base64"));
         return new Response(JSON.stringify(pinnedPayload), { status: 402, headers });
       };
@@ -440,11 +497,11 @@ export function createX402GuardFetch({
       const payerFetch = createPayerFetch(guardedInnerFetch);
       try {
         return await payerFetch(url, init);
-      } catch (err) {
+      } finally {
         if (pendingApproval?.reservationId && costKillSwitch) {
           costKillSwitch.releaseReservation(pendingApproval.reservationId);
+          pendingApproval = null;
         }
-        throw err;
       }
     };
   }
@@ -452,7 +509,7 @@ export function createX402GuardFetch({
   // Legacy mode (pre-wrapped payerFetchImpl): still enforces atomic reservation + policy checks
   return async function legacyGuardedX402Fetch(url, init = {}) {
     const targetUrl = typeof url === "string" ? url : String(url?.url || url);
-    const method = String(init?.method || "GET").toUpperCase();
+    const method = String(init?.method || (typeof url === "object" && url?.method) || "GET").toUpperCase();
 
     const probeRes = await fetchImpl(url, init);
     if (probeRes.status !== 402) {
@@ -466,25 +523,18 @@ export function createX402GuardFetch({
       paidRes = await payerFetchImpl(url, init);
     } catch (netErr) {
       if (costKillSwitch && reservationId) {
-        costKillSwitch.settleReservation(reservationId, { actualCostUsd: inspection.estimatedUsd });
+        costKillSwitch.settleReservation(reservationId, { actualCostMicros: inspection.estimatedMicros });
       }
       throw netErr;
     }
 
-    let settlement = null;
-    try {
-      const rawSettle =
-        paidRes.headers?.get?.("payment-response") || paidRes.headers?.get?.("PAYMENT-RESPONSE");
-      if (rawSettle) settlement = decodePaymentResponseHeader(rawSettle);
-    } catch {
-      settlement = null;
-    }
+    const settlement = decodeSettlementFromResponse(paidRes);
 
     if (costKillSwitch && reservationId) {
       if (paidRes.status === 402 && settlement?.success !== true) {
         costKillSwitch.releaseReservation(reservationId);
       } else {
-        costKillSwitch.settleReservation(reservationId, { actualCostUsd: inspection.estimatedUsd });
+        costKillSwitch.settleReservation(reservationId, { actualCostMicros: inspection.estimatedMicros });
       }
     }
 
