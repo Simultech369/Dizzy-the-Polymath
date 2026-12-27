@@ -205,6 +205,54 @@ async function runIntegrationTests() {
       assert.equal(policy.attempts[0].selection.selected_seat_id, "qwen_local");
     });
 
+    // Verify default DIZZY_CHAT_BACKEND=local AND explicit lfm3_local in private_self stay compact for CPU inference
+    await withCapturingOpenAICompat("compact local reply", async ({ requests }) => {
+      const prevChatBackend = process.env.DIZZY_CHAT_BACKEND;
+      const prevOllamaModel = process.env.OLLAMA_MODEL;
+      try {
+        process.env.DIZZY_CHAT_BACKEND = "local";
+        process.env.OLLAMA_MODEL = "lfm3:1.7b";
+        const defaultLocalRes = await handleIncomingMessage({
+          message: {
+            text: "Hi from local N100 CPU",
+            runtime_context: { trust_zone: "private_self" },
+            channel: "dashboard_chat",
+          },
+        });
+        assert.equal(defaultLocalRes.kind, "reply");
+        assert.equal(requests.length, 1);
+        assert.equal(requests[0].body.model, "lfm3:1.7b");
+        const compactDefaultSys = requests[0].body.messages.find((m) => m.role === "system")?.content || "";
+        assert.match(compactDefaultSys, /prompt_profile=compact_local_cpu/, "Default local backend should use compact CPU prompt profile");
+        assert.ok(compactDefaultSys.length < 2000, `Default local system prompt must stay < 2000 chars, got ${compactDefaultSys.length}`);
+
+        const explicitLfmRes = await handleIncomingMessage({
+          message: {
+            text: "Please inspect the git branch diff and security review",
+            runtime_context: { trust_zone: "private_self" },
+            channel: "dashboard_chat",
+            selection: {
+              seat_id: "lfm3_local",
+              model_id: "lfm3:1.7b",
+              harness_id: "native_chat",
+            },
+          },
+        });
+        assert.equal(explicitLfmRes.kind, "reply");
+        assert.equal(requests.length, 2);
+        assert.equal(requests[1].body.model, "lfm3:1.7b");
+        const lfmPayloadText = JSON.stringify(requests[1].body.messages);
+        assert.equal(lfmPayloadText.includes("ASSEMBLED CONTEXT"), false, "Compact local seat should skip 150KB context assembly");
+        assert.equal(lfmPayloadText.includes("SELECTED LOCAL SKILLS"), false, "Compact local seat should skip 6KB skill prompt bloat");
+        assert.ok(lfmPayloadText.length < 2600, `Explicit lfm3_local payload should stay compact, got ${lfmPayloadText.length}`);
+      } finally {
+        if (prevChatBackend === undefined) delete process.env.DIZZY_CHAT_BACKEND;
+        else process.env.DIZZY_CHAT_BACKEND = prevChatBackend;
+        if (prevOllamaModel === undefined) delete process.env.OLLAMA_MODEL;
+        else process.env.OLLAMA_MODEL = prevOllamaModel;
+      }
+    });
+
     await withCapturingOpenAICompat("selected qwen over gemini default", async ({ requests }) => {
       const oldFetch = globalThis.fetch;
       const oldGeminiKey = process.env.GEMINI_API_KEY;

@@ -1280,11 +1280,18 @@ function initChatSurface() {
       const options = Array.isArray(data.executable_combinations) ? data.executable_combinations : [];
       seatOptionsById.clear();
       const defaultOption = `<option value="">Configured default - execution unverified</option>`;
+      const latencyTierLabels = {
+        fast_edge: "fast edge",
+        medium_local: "medium CPU",
+        slow_cpu_7b: "slow 7B CPU",
+        very_slow_cpu_reasoning: "very slow CPU",
+      };
       const rendered = options
         .filter((option) => option && option.enabled !== false && option.harness_id === "native_chat")
         .map((option) => {
           seatOptionsById.set(option.seat_id, option);
-          const label = `${option.label || option.seat_id} - ${option.model_id || "model unknown"}`;
+          const tierTag = latencyTierLabels[option.latency_tier] ? ` [${latencyTierLabels[option.latency_tier]}]` : "";
+          const label = `${option.label || option.seat_id} - ${option.model_id || "model unknown"}${tierTag}`;
           return `<option value="${escapeHtml(option.seat_id)}">${escapeHtml(label)}</option>`;
         })
         .join("");

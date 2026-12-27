@@ -14,6 +14,7 @@ const SCHEMA_VERSION = "dizzy.ollama_availability.v1";
 const DIRECT_RUN_PATH = process.argv[1] ? path.resolve(process.argv[1]) : "";
 
 const LOCAL_REVIEWER_PROBES = Object.freeze([
+  { role_key: "lfm3_local", model: "lfm3:1.7b" },
   { role_key: "gemma3_local", model: "gemma3:4b" },
   { role_key: "qwen_local", model: "qwen2.5-coder:7b" },
   { role_key: "glm4_local", model: "glm4:latest" },

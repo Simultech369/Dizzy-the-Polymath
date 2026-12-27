@@ -238,6 +238,16 @@ const localFastExecuted = await executeReviewerModelReview({
 });
 assert.equal(localFastExecuted.status, "submitted");
 
+const lfmLocalTarget = resolveReviewerExecutionTarget(
+  { role_key: "lfm3_local", primary_model: "lfm3:1.7b", lens: "fast local triage" },
+  { allowCloud: true, trustZone: "private_self", allowProviderEnv: false },
+);
+assert.equal(lfmLocalTarget.executable, true, "lfm3:1.7b must resolve as an executable local Ollama review target in private_self");
+assert.equal(lfmLocalTarget.isLocalIsolationRequired, true);
+assert.equal(lfmLocalTarget.model, "lfm3:1.7b");
+assert.equal(lfmLocalTarget.model_profile.expected_latency_band, "local_cpu_fast");
+assert.match(lfmLocalTarget.baseUrl, /^http:\/\/(127\.0\.0\.1|localhost):11434\/v1$/);
+
 const groqTarget = resolveReviewerExecutionTarget(
   { role_key: "gemma3_local", primary_model: "llama-3.1-8b-instant", lens: "fast cloud sanity" },
   { allowCloud: true, trustZone: "trusted_collaborator", cloudProvider: "groq", cloudApiKey: "test-key" },

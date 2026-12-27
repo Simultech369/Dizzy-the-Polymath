@@ -42,7 +42,7 @@ assert.strictEqual(Object.keys(divisions).length, 8, "Router roster must expose 
 assert.strictEqual(divisions, EIGHT_DIVISIONS_ROSTER, "getAllDivisions must return the canonical roster");
 
 const roles = getAllRoles();
-assert.strictEqual(Object.keys(roles).length, 41, "Router roster currently contains 41 roles");
+assert.strictEqual(Object.keys(roles).length, 42, "Router roster currently contains 42 roles");
 
 const r1 = resolveDivisionModelRoute("liquid_dynamics_critic");
 assert.strictEqual(r1.ok, true);
@@ -68,6 +68,15 @@ assert.strictEqual(r5.primary_model, "claude-sonnet-4");
 const r6 = resolveDivisionModelRoute("gemma3_local");
 assert.strictEqual(r6.division_key, "DIV_VII");
 assert.strictEqual(r6.primary_model, "gemma3:4b");
+assert.strictEqual(r6.backend, "ollama");
+assert.strictEqual(r6.data_boundary, "local_machine");
+
+const r6Lfm = resolveDivisionModelRoute("lfm3_local");
+assert.strictEqual(r6Lfm.ok, true);
+assert.strictEqual(r6Lfm.division_key, "DIV_VII");
+assert.strictEqual(r6Lfm.primary_model, "lfm3:1.7b");
+assert.strictEqual(r6Lfm.backend, "ollama");
+assert.strictEqual(r6Lfm.data_boundary, "local_machine");
 
 const r7 = resolveDivisionModelRoute("git_diff_engine");
 assert.strictEqual(r7.division_key, "DIV_VIII");
@@ -170,16 +179,25 @@ assert.ok(glm4Option, "glm4 local seat should be selectable");
 assert.strictEqual(glm4Option.model_id, "glm4:latest");
 assert.strictEqual(glm4Option.enabled, true);
 assert.strictEqual(glm4Option.license_class, "permissive_mit_apache");
+const lfm3Option = selectionOptions.find((option) => option.seat_id === "lfm3_local");
+assert.ok(lfm3Option, "lfm3_local fast edge seat should be selectable");
+assert.strictEqual(lfm3Option.model_id, "lfm3:1.7b");
+assert.strictEqual(lfm3Option.enabled, true);
+assert.strictEqual(lfm3Option.latency_tier, "fast_edge");
+assert.strictEqual(lfm3Option.license_class, "custom_community");
+assert.match(lfm3Option.license_note, /LFM Open License v1\.0/);
 for (const option of selectionOptions) {
   assert.ok(
     ["permissive_mit_apache", "custom_community", "proprietary_api"].includes(option.license_class),
     `Expected explicit license_class for seat ${option.seat_id}, got ${option.license_class}`,
   );
   assert.ok(String(option.license_note || "").length > 0, `Expected license_note for seat ${option.seat_id}`);
+  assert.ok(String(option.latency_tier || "").length > 0, `Expected latency_tier for seat ${option.seat_id}`);
 }
 
 const reviewOptions = getCouncilReviewSelectionOptions();
-assert.ok(reviewOptions.length >= 5, "local review harness should expose configured local review seats including glm4_local");
+assert.ok(reviewOptions.length >= 6, "local review harness should expose configured local review seats including lfm3_local and glm4_local");
+assert.ok(reviewOptions.some((option) => option.seat_id === "lfm3_local"), "lfm3_local should be available as a fast local review seat");
 const qwenReviewOption = reviewOptions.find((option) => option.seat_id === "qwen_local");
 assert.ok(qwenReviewOption, "qwen local seat should be selectable for bounded JSON review");
 assert.strictEqual(qwenReviewOption.harness_id, "dizzy_json_review");
