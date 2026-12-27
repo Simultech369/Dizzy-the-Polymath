@@ -13,6 +13,23 @@ export const CANONICAL_USDC_BY_NETWORK = Object.freeze({
 const MAX_HEADER_BYTES = 65_536;
 const EVM_ADDR_RE = /^0x[0-9a-f]{40}$/;
 
+/**
+ * Normalizes an HTTP(S) URL for strict x402 resource binding:
+ * lowercases scheme/host, strips default ports (:80 / :443) and #fragment,
+ * resolves dot segments, and preserves exact path, trailing slash, percent-encoding, and query.
+ */
+export function normalizeComparableUrl(rawUrl) {
+  if (typeof rawUrl !== "string" || !rawUrl.trim()) return null;
+  try {
+    const parsed = new URL(rawUrl.trim());
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return null;
+    parsed.hash = "";
+    return parsed.href;
+  } catch {
+    return null;
+  }
+}
+
 export class X402GuardError extends Error {
   constructor(message, { code = "X402_GUARD_BLOCKED", receipt = null } = {}) {
     super(message);
@@ -113,10 +130,22 @@ export function inspectX402Challenge(paymentRequired, policy = {}) {
     policy.maxAmountAtomic !== undefined ? parseAtomic(policy.maxAmountAtomic) : 100_000n;
   const assetDecimals = Number.isInteger(policy.assetDecimals) && policy.assetDecimals >= 0 ? policy.assetDecimals : 6;
   const requireBazaarExtension = Boolean(policy.requireBazaarExtension);
+  const enforceResourceUrlMatch = policy.enforceResourceUrlMatch !== false;
 
   const reasons = [];
   if (!paymentRequired || typeof paymentRequired !== "object") {
     reasons.push("missing_payment_required_payload");
+  }
+  if (policy.expectedResourceUrl !== undefined && enforceResourceUrlMatch) {
+    const expectedNorm = normalizeComparableUrl(policy.expectedResourceUrl);
+    const rawOfferedUrl =
+      typeof paymentRequired?.resource === "string"
+        ? paymentRequired.resource
+        : paymentRequired?.resource?.url;
+    const offeredNorm = normalizeComparableUrl(rawOfferedUrl);
+    if (!expectedNorm || !offeredNorm || expectedNorm !== offeredNorm) {
+      reasons.push(`resource_url_mismatch (${rawOfferedUrl || "missing"} != ${policy.expectedResourceUrl})`);
+    }
   }
   const accepts = Array.isArray(paymentRequired?.accepts) ? paymentRequired.accepts : [];
   if (accepts.length === 0) {
@@ -299,6 +328,29 @@ export function createX402GuardFetch({
   }
 
   async function inspectAndReserve402(probeRes, targetUrl, method) {
+    const blockRedirected402 = policy.blockRedirected402 !== false;
+    if (blockRedirected402) {
+      const targetNorm = normalizeComparableUrl(targetUrl);
+      const resUrlNorm = typeof probeRes?.url === "string" && probeRes.url ? normalizeComparableUrl(probeRes.url) : null;
+      const urlChanged = Boolean(targetNorm && resUrlNorm && resUrlNorm !== targetNorm);
+      if (probeRes?.redirected === true || urlChanged) {
+        const receipt = {
+          schema_version: X402_PAYMENT_GUARD_RECEIPT_SCHEMA,
+          timestamp: new Date().toISOString(),
+          url: targetUrl,
+          response_url: probeRes?.url || null,
+          verdict: "BLOCKED",
+          reasons: ["redirected_before_402"],
+        };
+        receipt.evidence_sha256 = sha256Hex(receipt);
+        emitReceipt(receipt);
+        throw new X402GuardError(
+          `Blocked x402 payment: 402 response followed a redirect (${probeRes?.url || "unknown"} != ${targetUrl})`,
+          { code: "X402_REDIRECTED_402", receipt }
+        );
+      }
+    }
+
     const rawPayReq =
       probeRes.headers?.get?.("payment-required") || probeRes.headers?.get?.("PAYMENT-REQUIRED");
     let paymentRequired = null;
@@ -321,7 +373,12 @@ export function createX402GuardFetch({
       throw new X402GuardError("Blocked malformed x402 402 challenge", { code: "X402_MALFORMED_402", receipt });
     }
 
-    const inspection = inspectX402Challenge(paymentRequired, policy);
+    const effectivePolicy =
+      policy.enforceResourceUrlMatch === false
+        ? policy
+        : { ...policy, expectedResourceUrl: policy.expectedResourceUrl ?? targetUrl };
+
+    const inspection = inspectX402Challenge(paymentRequired, effectivePolicy);
     if (!inspection.allowed) {
       emitReceipt(inspection.receipt);
       throw new X402GuardError(`Blocked x402 payment: ${inspection.reasons.join(", ")}`, {
@@ -551,5 +608,178 @@ export function createX402GuardFetch({
     };
     emitReceipt({ ...finalBody, evidence_sha256: sha256Hex(finalBody) });
     return paidRes;
+  };
+}
+
+/**
+ * Installs Dizzy pre-payment and post-creation guardrails directly onto an `@x402/core`
+ * `x402Client` via `onBeforePaymentCreation`, `onAfterPaymentCreation`, and
+ * `onPaymentCreationFailure` lifecycle hooks (compatible with `@x402/axios`, MCP, and
+ * custom non-fetch x402 transports).
+ */
+export function installOnX402Client(
+  x402Client,
+  {
+    costKillSwitch = null,
+    watchdog = null,
+    policy = {},
+    sessionId = "x402_client_session",
+    onReceipt = null,
+  } = {}
+) {
+  if (!x402Client || typeof x402Client.onBeforePaymentCreation !== "function") {
+    throw new Error("installOnX402Client requires an x402Client instance with onBeforePaymentCreation().");
+  }
+
+  function emitReceipt(receipt) {
+    if (typeof onReceipt === "function") onReceipt(receipt);
+  }
+
+  // WeakMap keyed by context.paymentRequired -> FIFO queue of pending reservations (GC-safe, concurrency-safe)
+  const pendingByReq = new WeakMap();
+
+  function pushPending(keyObj, entry) {
+    if (!keyObj || typeof keyObj !== "object") return;
+    let queue = pendingByReq.get(keyObj);
+    if (!queue) {
+      queue = [];
+      pendingByReq.set(keyObj, queue);
+    }
+    queue.push(entry);
+  }
+
+  function shiftPending(keyObj) {
+    if (!keyObj || typeof keyObj !== "object") return null;
+    const queue = pendingByReq.get(keyObj);
+    if (!queue || queue.length === 0) return null;
+    const entry = queue.shift();
+    if (queue.length === 0) pendingByReq.delete(keyObj);
+    return entry;
+  }
+
+  const beforePaymentCreation = async (context = {}) => {
+    const paymentRequired = context.paymentRequired || {};
+    const selectedReq = context.selectedRequirements;
+    const challengeView = {
+      x402Version: paymentRequired.x402Version ?? 2,
+      resource: paymentRequired.resource,
+      accepts: selectedReq && typeof selectedReq === "object" ? [selectedReq] : [],
+      extensions: paymentRequired.extensions,
+    };
+
+    const inspection = inspectX402Challenge(challengeView, policy);
+    if (!inspection.allowed) {
+      emitReceipt(inspection.receipt);
+      return { abort: true, reason: `Dizzy x402 policy blocked: ${inspection.reasons.join(", ")}` };
+    }
+
+    const resourceUrl =
+      typeof paymentRequired.resource === "string"
+        ? paymentRequired.resource
+        : paymentRequired.resource?.url || "x402_resource";
+
+    if (watchdog) {
+      const stepCheck = watchdog.recordStep({
+        tool: "x402_client_pay",
+        args: {
+          resource: resourceUrl,
+          payTo: inspection.selected.payTo,
+          amount: inspection.selected.amountAtomic,
+        },
+        stateDelta: { paymentAuthorized: true, resource: resourceUrl },
+      });
+      if (!stepCheck.ok) {
+        emitReceipt(stepCheck.receipt);
+        return { abort: true, reason: `Dizzy RunawayExecutionWatchdog blocked: ${stepCheck.error}` };
+      }
+    }
+
+    let reservationId = null;
+    if (costKillSwitch) {
+      const reserve = costKillSwitch.reserveSpend({
+        estimatedCostMicros: inspection.estimatedMicros,
+        sessionId,
+      });
+      if (!reserve.allowed) {
+        emitReceipt(reserve.receipt);
+        return { abort: true, reason: `Dizzy CostKillSwitch blocked: ${reserve.reason}` };
+      }
+      reservationId = reserve.reservationId;
+    }
+
+    const keyObj = context.paymentRequired && typeof context.paymentRequired === "object" ? context.paymentRequired : selectedReq;
+    pushPending(keyObj, { inspection, reservationId, resourceUrl });
+  };
+
+  const afterPaymentCreation = async (context = {}) => {
+    const keyObj =
+      context.paymentRequired && typeof context.paymentRequired === "object"
+        ? context.paymentRequired
+        : context.selectedRequirements;
+    const pending = shiftPending(keyObj);
+    if (!pending) return;
+
+    const { inspection, reservationId, resourceUrl } = pending;
+    const sigCheck = verifyOutboundPaymentSignature(context.paymentPayload, inspection.selected);
+    if (!sigCheck.ok) {
+      if (costKillSwitch && reservationId) costKillSwitch.releaseReservation(reservationId);
+      const receipt = {
+        schema_version: X402_PAYMENT_GUARD_RECEIPT_SCHEMA,
+        timestamp: new Date().toISOString(),
+        url: resourceUrl,
+        verdict: "BLOCKED",
+        reasons: [sigCheck.reason],
+      };
+      receipt.evidence_sha256 = sha256Hex(receipt);
+      emitReceipt(receipt);
+      throw new X402GuardError(`Blocked x402 payment payload mismatch: ${sigCheck.reason}`, {
+        code: "X402_SIGNATURE_MISMATCH",
+        receipt,
+      });
+    }
+
+    if (costKillSwitch && reservationId) {
+      costKillSwitch.settleReservation(reservationId, { actualCostMicros: inspection.estimatedMicros });
+    }
+
+    const body = {
+      schema_version: X402_PAYMENT_GUARD_RECEIPT_SCHEMA,
+      timestamp: new Date().toISOString(),
+      url: resourceUrl,
+      verdict: "SIGNED",
+      selected_option: inspection.selected,
+      estimated_micro_usd: inspection.estimatedMicros.toString(),
+      estimated_usd: Number(inspection.estimatedUsd.toFixed(6)),
+      has_bazaar_extension: inspection.hasBazaar,
+    };
+    emitReceipt({ ...body, evidence_sha256: sha256Hex(body) });
+  };
+
+  const paymentCreationFailure = async (context = {}) => {
+    const keyObj =
+      context.paymentRequired && typeof context.paymentRequired === "object"
+        ? context.paymentRequired
+        : context.selectedRequirements;
+    const pending = shiftPending(keyObj);
+    if (pending?.reservationId && costKillSwitch) {
+      costKillSwitch.releaseReservation(pending.reservationId);
+    }
+  };
+
+  x402Client.onBeforePaymentCreation(beforePaymentCreation);
+  if (typeof x402Client.onAfterPaymentCreation === "function") {
+    x402Client.onAfterPaymentCreation(afterPaymentCreation);
+  }
+  if (typeof x402Client.onPaymentCreationFailure === "function") {
+    x402Client.onPaymentCreationFailure(paymentCreationFailure);
+  }
+
+  return {
+    installed: true,
+    hooks: {
+      beforePaymentCreation,
+      afterPaymentCreation,
+      paymentCreationFailure,
+    },
   };
 }

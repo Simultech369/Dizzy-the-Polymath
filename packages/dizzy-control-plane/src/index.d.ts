@@ -120,6 +120,9 @@ export interface X402GuardPolicy {
   maxAmountAtomic?: bigint | string | number;
   assetDecimals?: number;
   requireBazaarExtension?: boolean;
+  expectedResourceUrl?: string;
+  enforceResourceUrlMatch?: boolean;
+  blockRedirected402?: boolean;
 }
 
 export interface X402InspectionResult {
@@ -144,6 +147,39 @@ export interface X402GuardFetchOptions {
   onReceipt?: (receipt: Record<string, unknown>) => void;
 }
 
+export interface X402ClientHookTarget {
+  onBeforePaymentCreation: (
+    hook: (context: {
+      paymentRequired?: Record<string, unknown>;
+      selectedRequirements?: Record<string, unknown>;
+    }) => Promise<void | { abort: true; reason: string }>,
+  ) => unknown;
+  onAfterPaymentCreation?: (
+    hook: (context: {
+      paymentRequired?: Record<string, unknown>;
+      selectedRequirements?: Record<string, unknown>;
+      paymentPayload?: Record<string, unknown>;
+    }) => Promise<void>,
+  ) => unknown;
+  onPaymentCreationFailure?: (
+    hook: (context: {
+      paymentRequired?: Record<string, unknown>;
+      selectedRequirements?: Record<string, unknown>;
+      error?: Error;
+      paymentPayload?: Record<string, unknown>;
+    }) => Promise<void>,
+  ) => unknown;
+}
+
+export interface InstallOnX402ClientOptions {
+  costKillSwitch?: CostKillSwitch | null;
+  watchdog?: RunawayExecutionWatchdog | null;
+  policy?: X402GuardPolicy;
+  sessionId?: string;
+  onReceipt?: (receipt: Record<string, unknown>) => void;
+}
+
+export declare function normalizeComparableUrl(rawUrl: string | null | undefined): string | null;
 export declare function decodePaymentRequiredHeader(headerValue: string | null | undefined): Record<string, unknown> | null;
 export declare function decodePaymentSignatureHeader(headerValue: string | null | undefined): Record<string, unknown> | null;
 export declare function decodePaymentResponseHeader(headerValue: string | null | undefined): Record<string, unknown> | null;
@@ -157,6 +193,17 @@ export declare function verifyOutboundPaymentSignature(
 ): { ok: boolean; reason: string };
 
 export declare function createX402GuardFetch(opts: X402GuardFetchOptions): typeof fetch;
+export declare function installOnX402Client(
+  x402Client: X402ClientHookTarget,
+  opts?: InstallOnX402ClientOptions,
+): {
+  installed: true;
+  hooks: {
+    beforePaymentCreation: (context?: Record<string, unknown>) => Promise<void | { abort: true; reason: string }>;
+    afterPaymentCreation: (context?: Record<string, unknown>) => Promise<void>;
+    paymentCreationFailure: (context?: Record<string, unknown>) => Promise<void>;
+  };
+};
 
 export interface WalletGuardOptions {
   maxNativeValueWei?: bigint | number | string;
@@ -178,7 +225,11 @@ export interface ControlPlane {
   watchdog: RunawayExecutionWatchdog;
   receipts: Record<string, unknown>[];
   onReceipt: (receipt: Record<string, unknown>) => void;
-  guardX402Fetch(x402Opts?: Omit<X402GuardFetchOptions, "costKillSwitch" | "watchdog" | "onReceipt">): typeof fetch;
+  guardX402Fetch(x402Opts?: Omit<X402GuardFetchOptions, "onReceipt">): typeof fetch;
+  installOnX402Client(
+    x402Client: X402ClientHookTarget,
+    hookOpts?: Omit<InstallOnX402ClientOptions, "onReceipt">,
+  ): ReturnType<typeof installOnX402Client>;
   wrapAgentKitActionProvider<T extends { getActions: (...args: unknown[]) => unknown[] }>(
     provider: T,
     wrapOpts?: {

@@ -80,6 +80,24 @@ The following projects served as reference architectures and concept inputs. All
 - **Notes:** AGPL-3.0 license verified. Architecture-study only, strictly quarantined.
 - **Provenance Gate:** Verified clean-room implementation.
 
+### `x402-foundation/x402`
+- **Borrowing Class:** `mechanism_translation`
+- **Disposition:** `add_third_party_notice`
+- **Notes:** Apache-2.0 license verified. x402 v2 wire format (`PAYMENT-REQUIRED`, `PAYMENT-SIGNATURE`, `PAYMENT-RESPONSE`), EIP-3009/Permit2 payload schemas, and `@x402/core` `x402Client` lifecycle hook interfaces (`onBeforePaymentCreation`, `onAfterPaymentCreation`, `onPaymentCreationFailure`) referenced for clean-room interoperability in `packages/dizzy-control-plane`.
+- **Provenance Gate:** Verified clean-room implementation.
+
+### `TKCollective/tanilo-x402-guard`
+- **Borrowing Class:** `idea_only`
+- **Disposition:** `add_third_party_notice`
+- **Notes:** Apache-2.0 license verified. Strict `resource.url` binding and redirect-before-402 threat-model concepts referenced for clean-room enforcement in `packages/dizzy-control-plane`. Zero code copied.
+- **Provenance Gate:** Verified clean-room implementation.
+
+### `AffixIO/SDK`
+- **Borrowing Class:** `idea_only`
+- **Disposition:** `add_third_party_notice`
+- **Notes:** Pre-payment `onBeforePaymentCreation` `{ abort: true, reason }` hook integration pattern referenced for clean-room ergonomics in `packages/dizzy-control-plane`. Zero code copied.
+- **Provenance Gate:** Verified clean-room implementation.
+
 ---
 
 ## 2. Standard Upstream License Attributions

@@ -22,12 +22,14 @@ export {
   BASE_SEPOLIA_NETWORK,
   CANONICAL_USDC_BY_NETWORK,
   X402GuardError,
+  normalizeComparableUrl,
   decodePaymentRequiredHeader,
   decodePaymentSignatureHeader,
   decodePaymentResponseHeader,
   inspectX402Challenge,
   verifyOutboundPaymentSignature,
   createX402GuardFetch,
+  installOnX402Client,
 } from "./x402_guard.mjs";
 
 export {

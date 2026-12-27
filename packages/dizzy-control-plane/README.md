@@ -15,7 +15,9 @@ Autonomous agents holding on-chain wallets fail in predictable ways:
 
 - **`CostKillSwitch`** (`src/cost_kill_switch.mjs`): Fail-closed per-request, per-session, and rolling 1-hour USD caps.
 - **`RunawayExecutionWatchdog`** (`src/runaway_watchdog.mjs`): Halts identical action spinning, `A -> B -> A -> B` cyclic thrashing, zero-progress stagnation, and hard step ceilings.
-- **Native x402 v2 Payment Guard** (`src/x402_guard.mjs`): Decodes `PAYMENT-REQUIRED` (including `extensions.bazaar`), `PAYMENT-SIGNATURE` (EIP-3009 `authorization` and `@x402/evm` Permit2 `permit2Authorization`), and `PAYMENT-RESPONSE` / `X-PAYMENT-RESPONSE`; enforces canonical Base Mainnet/Sepolia USDC allowlists, payee allowlists, exact BigInt spend caps, and `CostKillSwitch` + `RunawayExecutionWatchdog` checks **before** invoking your x402 signer or transmitting signed headers.
+- **Native x402 v2 Payment Guard** (`src/x402_guard.mjs`):
+  - **`createX402GuardFetch`:** TOCTOU-free `@x402/fetch` wrapper enforcing strict `resource.url` binding (`normalizeComparableUrl`), blocking redirected `402` responses (`blockRedirected402`), pinning `402` challenges to a single policy-compliant option, verifying outbound `PAYMENT-SIGNATURE` / `X-PAYMENT` headers (both EIP-3009 `payload.authorization` and `@x402/evm` Permit2 `payload.permit2Authorization`, across `Request.headers` and `init.headers`), and decoding `PAYMENT-RESPONSE` / `X-PAYMENT-RESPONSE`.
+  - **`installOnX402Client`:** Native `@x402/core` `x402Client` lifecycle hook adapter (`onBeforePaymentCreation`, `onAfterPaymentCreation`, `onPaymentCreationFailure`) for `@x402/axios`, MCP, and non-`fetch` transports.
 - **Drop-In Adapters** (`src/adapters.mjs`):
   - `wrapAgentKitActionProvider()` — Coinbase AgentKit
   - `wrapLangChainTool()` — LangChain tools
@@ -51,9 +53,42 @@ const res = await safeX402Fetch("https://api.example.com/paid-endpoint", {
 });
 ```
 
+### Native `@x402/core` `x402Client` Lifecycle Hook (`@x402/axios`, MCP, or custom transports)
+
+```js
+import { x402Client } from "@x402/core/client";
+import { createControlPlane, BASE_MAINNET_NETWORK } from "@simultech369/dizzy-control-plane";
+
+const client = new x402Client();
+const controlPlane = createControlPlane({ maxCostPerRequestUsd: 0.05, maxCostPerSessionUsd: 0.50 });
+
+controlPlane.installOnX402Client(client, {
+  policy: {
+    allowedNetworks: [BASE_MAINNET_NETWORK],
+    maxAmountAtomic: 50_000n,
+  },
+});
+```
+
+*(Use either `guardX402Fetch` for `@x402/fetch` or `installOnX402Client` for `@x402/axios`/MCP — if combining both on the same `controlPlane`, pass `costKillSwitch: null` to `installOnX402Client` so budget is reserved once.)*
+
+## Runnable Zero-Cost Local Demo
+
+```bash
+node examples/x402-local-demo.mjs
+```
+
 ## x402 Foundation Integration Reference
 
-- **x402 header & extension parsing / policy enforcement:** [`src/x402_guard.mjs`](./src/x402_guard.mjs) (`decodePaymentRequiredHeader`, `decodePaymentResponseHeader`, `inspectX402Challenge`, `createX402GuardFetch`)
+- **x402 header & extension parsing / policy enforcement / lifecycle hooks:** [`src/x402_guard.mjs`](./src/x402_guard.mjs) (`decodePaymentRequiredHeader`, `decodePaymentResponseHeader`, `inspectX402Challenge`, `verifyOutboundPaymentSignature`, `createX402GuardFetch`, `installOnX402Client`)
+
+## Clean-Room Attribution & References
+
+All code in `@simultech369/dizzy-control-plane` is written clean-room under the ISC license with zero runtime dependencies. Architectural design and threat-modeling references:
+
+- **x402 v2 Specification & `@x402/core` Client Lifecycle Hooks (`onBeforePaymentCreation` / `onAfterPaymentCreation` / `onPaymentCreationFailure`):** [`x402-foundation/x402`](https://github.com/x402-foundation/x402) (Apache-2.0)
+- **Resource-URL binding & redirect-before-402 threat model:** Informed by ecosystem threat analysis in [`TKCollective/tanilo-x402-guard`](https://github.com/TKCollective/tanilo-x402-guard) (Apache-2.0)
+- **Pre-payment hook ergonomics (`{ abort: true, reason }`):** Informed by [`AffixIO/SDK`](https://github.com/AffixIO/SDK/tree/main/examples/x402-before-pay)
 
 ## Test
 

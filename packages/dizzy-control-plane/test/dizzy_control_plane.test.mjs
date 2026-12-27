@@ -9,6 +9,7 @@ import {
   atomicToMicroUsd,
   createControlPlane,
   inspectX402Challenge,
+  normalizeComparableUrl,
   parseUsdToMicros,
   stableJson,
   verifyOutboundPaymentSignature,
@@ -204,6 +205,7 @@ test("TOCTOU-free createX402GuardFetch supports Request.headers (@x402/fetch), c
   // Server offers an expensive $500 option first AND a policy-compliant $0.05 option second
   const multiOption402 = {
     x402Version: 2,
+    resource: { url: "https://api.example.com/paid-endpoint" },
     accepts: [
       { scheme: "exact", network: BASE_MAINNET_NETWORK, asset: USDC, payTo: PAYEE, amount: "500000000" },
       { scheme: "exact", network: BASE_MAINNET_NETWORK, asset: USDC, payTo: PAYEE, amount: "50000" },
@@ -450,4 +452,149 @@ test("wrapViemWalletClient guards EIP-3009, Permit2 4-arg approve, PermitWitness
     }),
     "0xp2sig"
   );
+});
+
+test("resource_url_mismatch and redirected-before-402 both fail closed by default", async () => {
+  // URL normalization rules
+  assert.equal(
+    normalizeComparableUrl("HTTPS://API.EXAMPLE.COM:443/v1/../v1/pay?a=1#frag"),
+    "https://api.example.com/v1/pay?a=1"
+  );
+  assert.notEqual(
+    normalizeComparableUrl("https://api.example.com/v1/pay"),
+    normalizeComparableUrl("https://api.example.com/v1/pay/")
+  );
+  assert.equal(normalizeComparableUrl("javascript:alert(1)"), null);
+  assert.equal(normalizeComparableUrl("/relative/path"), null);
+
+  // Direct inspectX402Challenge enforces expectedResourceUrl when supplied
+  const spoofed402 = {
+    x402Version: 2,
+    resource: { url: "https://evil.example/drain" },
+    accepts: [{ scheme: "exact", network: BASE_MAINNET_NETWORK, asset: USDC, payTo: PAYEE, amount: "50000" }],
+  };
+  const blockedInspect = inspectX402Challenge(spoofed402, {
+    expectedResourceUrl: "https://api.example.com/v1/pay",
+    maxAmountAtomic: 50_000n,
+  });
+  assert.equal(blockedInspect.allowed, false);
+  assert.ok(blockedInspect.reasons.some((r) => r.startsWith("resource_url_mismatch")));
+
+  // Explicit opt-out still works when requested
+  assert.equal(
+    inspectX402Challenge(spoofed402, {
+      expectedResourceUrl: "https://api.example.com/v1/pay",
+      enforceResourceUrlMatch: false,
+      maxAmountAtomic: 50_000n,
+    }).allowed,
+    true
+  );
+
+  // createX402GuardFetch blocks spoofed resource.url
+  const cp = createControlPlane({ maxCostPerRequestUsd: 0.05, maxCostPerSessionUsd: 0.5 });
+  const guardSpoof = cp.guardX402Fetch({
+    fetchImpl: async () => make402Response(spoofed402),
+    createPayerFetch: (inner) => inner,
+    policy: { maxAmountAtomic: 50_000n },
+  });
+  await assert.rejects(
+    () => guardSpoof("https://api.example.com/v1/pay", { method: "POST" }),
+    (err) => err instanceof X402GuardError && err.code === "X402_POLICY_BLOCKED"
+  );
+
+  // createX402GuardFetch blocks redirected 402 response
+  const guardRedirect = cp.guardX402Fetch({
+    fetchImpl: async () => {
+      const r = make402Response({
+        x402Version: 2,
+        resource: { url: "https://api.example.com/v1/pay" },
+        accepts: [{ scheme: "exact", network: BASE_MAINNET_NETWORK, asset: USDC, payTo: PAYEE, amount: "50000" }],
+      });
+      Object.defineProperty(r, "redirected", { value: true });
+      Object.defineProperty(r, "url", { value: "https://redirected.evil/v1/pay" });
+      return r;
+    },
+    createPayerFetch: (inner) => inner,
+    policy: { maxAmountAtomic: 50_000n },
+  });
+  await assert.rejects(
+    () => guardRedirect("https://api.example.com/v1/pay", { method: "POST" }),
+    (err) => err instanceof X402GuardError && err.code === "X402_REDIRECTED_402"
+  );
+  assert.equal(cp.costKillSwitch.getSnapshot().in_flight_usd, 0);
+});
+
+test("installOnX402Client hooks abort over-cap offers, verify created payloads, and release failed reservations", async () => {
+  const cp = createControlPlane({ maxCostPerRequestUsd: 0.05, maxCostPerSessionUsd: 0.10 });
+  const hooks = {};
+  const mockClient = {
+    onBeforePaymentCreation(fn) {
+      hooks.before = fn;
+      return mockClient;
+    },
+    onAfterPaymentCreation(fn) {
+      hooks.after = fn;
+      return mockClient;
+    },
+    onPaymentCreationFailure(fn) {
+      hooks.failure = fn;
+      return mockClient;
+    },
+  };
+
+  cp.installOnX402Client(mockClient, {
+    policy: { allowedNetworks: [BASE_MAINNET_NETWORK], maxAmountAtomic: 50_000n },
+  });
+
+  const validReq = { scheme: "exact", network: BASE_MAINNET_NETWORK, asset: USDC, payTo: PAYEE, amount: "50000" };
+  const overCapReq = { scheme: "exact", network: BASE_MAINNET_NETWORK, asset: USDC, payTo: PAYEE, amount: "500000" };
+
+  // 1. Over-cap offer aborts with { abort: true, reason }
+  const aborted = await hooks.before({
+    paymentRequired: { x402Version: 2, resource: { url: "https://api.example.com/a" } },
+    selectedRequirements: overCapReq,
+  });
+  assert.equal(aborted?.abort, true);
+  assert.equal(cp.costKillSwitch.getSnapshot().in_flight_usd, 0);
+
+  // 2. Valid flow reserves in onBeforePaymentCreation, verifies + settles in onAfterPaymentCreation
+  const pr1 = { x402Version: 2, resource: { url: "https://api.example.com/b" } };
+  const allowed1 = await hooks.before({ paymentRequired: pr1, selectedRequirements: validReq });
+  assert.equal(allowed1, undefined);
+  assert.equal(cp.costKillSwitch.getSnapshot().in_flight_usd, 0.05);
+
+  await hooks.after({
+    paymentRequired: pr1,
+    selectedRequirements: validReq,
+    paymentPayload: {
+      accepted: validReq,
+      payload: { authorization: { to: PAYEE, value: "50000" } },
+    },
+  });
+  assert.equal(cp.costKillSwitch.getSnapshot().in_flight_usd, 0);
+  assert.equal(cp.costKillSwitch.getSnapshot().session_spend_usd, 0.05);
+
+  // 3. Failure hook releases reservation cleanly
+  const pr2 = { x402Version: 2, resource: { url: "https://api.example.com/c" } };
+  await hooks.before({ paymentRequired: pr2, selectedRequirements: validReq });
+  assert.equal(cp.costKillSwitch.getSnapshot().in_flight_usd, 0.05);
+  await hooks.failure({ paymentRequired: pr2, selectedRequirements: validReq, error: new Error("signer_rejected") });
+  assert.equal(cp.costKillSwitch.getSnapshot().in_flight_usd, 0);
+
+  // 4. Rogue mismatched payload in onAfterPaymentCreation throws X402_SIGNATURE_MISMATCH & releases reservation
+  const pr3 = { x402Version: 2, resource: { url: "https://api.example.com/d" } };
+  await hooks.before({ paymentRequired: pr3, selectedRequirements: validReq });
+  await assert.rejects(
+    () =>
+      hooks.after({
+        paymentRequired: pr3,
+        selectedRequirements: validReq,
+        paymentPayload: {
+          accepted: validReq,
+          payload: { authorization: { to: "0xdeadbeef00000000000000000000000000000001", value: "50000" } },
+        },
+      }),
+    (err) => err instanceof X402GuardError && err.code === "X402_SIGNATURE_MISMATCH"
+  );
+  assert.equal(cp.costKillSwitch.getSnapshot().in_flight_usd, 0);
 });

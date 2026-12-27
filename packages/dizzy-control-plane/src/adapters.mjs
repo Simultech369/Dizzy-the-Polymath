@@ -1,6 +1,6 @@
 import { CostKillSwitch, atomicToMicroUsd, sha256Hex } from "./cost_kill_switch.mjs";
 import { RunawayExecutionWatchdog } from "./runaway_watchdog.mjs";
-import { createX402GuardFetch } from "./x402_guard.mjs";
+import { createX402GuardFetch, installOnX402Client } from "./x402_guard.mjs";
 
 export const WALLET_GUARD_RECEIPT_SCHEMA = "dizzy.wallet_guard_receipt.v1";
 
@@ -74,9 +74,18 @@ export function createControlPlane(opts = {}) {
     guardX402Fetch(x402Opts = {}) {
       return createX402GuardFetch({
         ...x402Opts,
-        costKillSwitch,
-        watchdog,
+        costKillSwitch: x402Opts.costKillSwitch === undefined ? costKillSwitch : x402Opts.costKillSwitch,
+        watchdog: x402Opts.watchdog === undefined ? watchdog : x402Opts.watchdog,
         sessionId: x402Opts.sessionId || sessionId,
+        onReceipt,
+      });
+    },
+    installOnX402Client(x402Client, hookOpts = {}) {
+      return installOnX402Client(x402Client, {
+        ...hookOpts,
+        costKillSwitch: hookOpts.costKillSwitch === undefined ? costKillSwitch : hookOpts.costKillSwitch,
+        watchdog: hookOpts.watchdog === undefined ? watchdog : hookOpts.watchdog,
+        sessionId: hookOpts.sessionId || sessionId,
         onReceipt,
       });
     },
