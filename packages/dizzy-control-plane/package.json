@@ -1,0 +1,52 @@
+{
+  "name": "@simultech369/dizzy-control-plane",
+  "version": "0.1.0",
+  "description": "Zero-dependency local-first AI agent control plane: CostKillSwitch, RunawayExecutionWatchdog, native x402 v2 spend & permit interceptor, and Coinbase AgentKit / LangChain / viem guardrails",
+  "type": "module",
+  "main": "./src/index.mjs",
+  "types": "./src/index.d.ts",
+  "files": [
+    "src/",
+    "README.md"
+  ],
+  "engines": {
+    "node": ">=20.0.0"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/Simultech369/Dizzy-the-Polymath.git",
+    "directory": "packages/dizzy-control-plane"
+  },
+  "homepage": "https://github.com/Simultech369/Dizzy-the-Polymath/tree/main/packages/dizzy-control-plane",
+  "exports": {
+    ".": {
+      "types": "./src/index.d.ts",
+      "default": "./src/index.mjs"
+    },
+    "./x402": {
+      "types": "./src/index.d.ts",
+      "default": "./src/x402_guard.mjs"
+    }
+  },
+  "scripts": {
+    "test": "node --test test/*.test.mjs",
+    "prepack": "npm test"
+  },
+  "keywords": [
+    "x402",
+    "base",
+    "usdc",
+    "ai-agents",
+    "agentkit",
+    "langchain",
+    "viem",
+    "guardrails",
+    "circuit-breaker",
+    "kill-switch",
+    "security",
+    "dizzy"
+  ],
+  "author": "Simultech369",
+  "license": "MIT",
+  "dependencies": {}
+}
