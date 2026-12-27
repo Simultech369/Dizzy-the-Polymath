@@ -245,6 +245,30 @@ async function runIntegrationTests() {
         assert.equal(lfmPayloadText.includes("ASSEMBLED CONTEXT"), false, "Compact local seat should skip 150KB context assembly");
         assert.equal(lfmPayloadText.includes("SELECTED LOCAL SKILLS"), false, "Compact local seat should skip 6KB skill prompt bloat");
         assert.ok(lfmPayloadText.length < 2600, `Explicit lfm3_local payload should stay compact, got ${lfmPayloadText.length}`);
+
+        // Explicit local seat in private_self must NOT be falsely blocked when OPENAI_COMPAT_BASE_URL is unset or cloud
+        const prevCompatUrl = process.env.OPENAI_COMPAT_BASE_URL;
+        try {
+          delete process.env.OPENAI_COMPAT_BASE_URL;
+          const unsetCompatRes = await handleIncomingMessage({
+            message: {
+              text: "Hello lfm3 with OPENAI_COMPAT_BASE_URL unset",
+              runtime_context: { trust_zone: "private_self" },
+              channel: "dashboard_chat",
+              selection: {
+                seat_id: "lfm3_local",
+                model_id: "lfm3:1.7b",
+                harness_id: "native_chat",
+              },
+            },
+          });
+          assert.equal(unsetCompatRes.kind, "reply");
+          assert.ok(unsetCompatRes.text.includes("compact local reply"), `Expected local reply, got: ${unsetCompatRes.text}`);
+          assert.equal(requests.length, 3, "Explicit local seat must call local Ollama even when OPENAI_COMPAT_BASE_URL is unset");
+        } finally {
+          if (prevCompatUrl === undefined) delete process.env.OPENAI_COMPAT_BASE_URL;
+          else process.env.OPENAI_COMPAT_BASE_URL = prevCompatUrl;
+        }
       } finally {
         if (prevChatBackend === undefined) delete process.env.DIZZY_CHAT_BACKEND;
         else process.env.DIZZY_CHAT_BACKEND = prevChatBackend;
