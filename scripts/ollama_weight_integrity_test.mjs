@@ -296,6 +296,58 @@ try {
   assert.equal(splitBrain.blocked, true);
   assert.match(splitBrain.reason, /disagreed with on-disk manifest/);
 
+  // Newer multi-runner Ollama manifest (e.g. lfm3:1.7b) where /api/tags reports the
+  // embedded application/vnd.docker.distribution.manifest.v2+json layer digest
+  const embeddedTagDigest = "e".repeat(64);
+  const lfmManifestDir = path.join(modelsDir, "manifests", "registry.ollama.ai", "library", "lfm3");
+  fs.mkdirSync(lfmManifestDir, { recursive: true });
+  const lfmManifestBytes = Buffer.from(JSON.stringify({
+    schemaVersion: 2,
+    mediaType: "application/vnd.docker.distribution.manifest.v2+json",
+    layers: [
+      { mediaType: "application/vnd.ollama.image.model", digest: `sha256:${qwenFixture.blobDigest}`, size: ggufBytes.length },
+      { mediaType: "application/vnd.docker.distribution.manifest.v2+json", digest: `sha256:${embeddedTagDigest}`, size: 776 },
+    ],
+    runner: "llamacpp",
+    format: "gguf",
+  }), "utf8");
+  fs.writeFileSync(path.join(lfmManifestDir, "1.7b"), lfmManifestBytes);
+  const lfmManifestDigest = sha256Buf(lfmManifestBytes);
+  const lfmPinDoc = {
+    schema_version: OLLAMA_WEIGHT_PIN_SCHEMA,
+    models: {
+      "lfm3:1.7b": {
+        sha256: lfmManifestDigest,
+        model_layer_sha256: qwenFixture.blobDigest,
+        allowed_formats: ["gguf"],
+      },
+    },
+  };
+  const lfmVerified = await verifyOllamaModelIntegrity({
+    model: "lfm3:1.7b",
+    pins: lfmPinDoc,
+    pinMode: "enforced",
+    modelsDir,
+    tags: {
+      models: [{ name: "lfm3:1.7b", digest: embeddedTagDigest, details: { format: "gguf" } }],
+    },
+  });
+  assert.equal(lfmVerified.status, "verified");
+  assert.equal(lfmVerified.verified, true);
+  assert.equal(lfmVerified.blocked, false);
+
+  const lfmSplitBrain = await verifyOllamaModelIntegrity({
+    model: "lfm3:1.7b",
+    pins: lfmPinDoc,
+    pinMode: "enforced",
+    modelsDir,
+    tags: {
+      models: [{ name: "lfm3:1.7b", digest: "d".repeat(64), details: { format: "gguf" } }],
+    },
+  });
+  assert.equal(lfmSplitBrain.status, "digest_mismatch");
+  assert.equal(lfmSplitBrain.blocked, true);
+
   // Unpinned model: blocked in enforced, allowed with unpinned_advisory in pin_if_present
   const unpinnedEnforced = await verifyOllamaModelIntegrity({
     model: "gemma3:4b",
