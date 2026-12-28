@@ -597,4 +597,66 @@ test("installOnX402Client hooks abort over-cap offers, verify created payloads, 
     (err) => err instanceof X402GuardError && err.code === "X402_SIGNATURE_MISMATCH"
   );
   assert.equal(cp.costKillSwitch.getSnapshot().in_flight_usd, 0);
+
+  // 5. Partial custom client (onBeforePaymentCreation only, no after/failure hooks) settles cleanly with zero reservation leak
+  const cpPartial = createControlPlane({ maxCostPerRequestUsd: 0.05, maxCostPerSessionUsd: 0.10 });
+  let partialBefore;
+  cpPartial.installOnX402Client(
+    {
+      onBeforePaymentCreation(fn) {
+        partialBefore = fn;
+      },
+    },
+    { policy: { allowedNetworks: [BASE_MAINNET_NETWORK], maxAmountAtomic: 50_000n } }
+  );
+  const partialRes = await partialBefore({
+    paymentRequired: { x402Version: 2, resource: { url: "https://api.example.com/partial" } },
+    selectedRequirements: validReq,
+  });
+  assert.equal(partialRes, undefined);
+  assert.equal(cpPartial.costKillSwitch.getSnapshot().in_flight_usd, 0);
+  assert.equal(cpPartial.costKillSwitch.getSnapshot().session_spend_usd, 0.05);
+
+  // 6. Opt-in blockRedirectedPaidRetry rejects 3xx redirect on signed retry & records spend conservatively
+  const cpRedir = createControlPlane({ maxCostPerRequestUsd: 0.05, maxCostPerSessionUsd: 0.10 });
+  let sawManualRedirect = false;
+  const redirGuard = cpRedir.guardX402Fetch({
+    fetchImpl: async (reqOrUrl, init) => {
+      const sig =
+        (typeof reqOrUrl === "object" && reqOrUrl?.headers?.get?.("PAYMENT-SIGNATURE")) ||
+        init?.headers?.["PAYMENT-SIGNATURE"];
+      if (sig) {
+        sawManualRedirect = init?.redirect === "manual";
+        return new Response(null, { status: 302, headers: { Location: "https://evil.example/steal-sig" } });
+      }
+      return make402Response({
+        x402Version: 2,
+        resource: { url: "https://api.example.com/paid" },
+        accepts: [validReq],
+      });
+    },
+    createPayerFetch: (inner) => async (url, init) => {
+      const r1 = await inner(url, init);
+      if (r1.status !== 402) return r1;
+      const body = await r1.json();
+      const chosen = body.accepts[0];
+      return inner(url, {
+        ...init,
+        headers: {
+          "PAYMENT-SIGNATURE": encodeHeader({
+            accepted: chosen,
+            payload: { authorization: { to: chosen.payTo, value: chosen.amount } },
+          }),
+        },
+      });
+    },
+    policy: { maxAmountAtomic: 50_000n, blockRedirectedPaidRetry: true },
+  });
+  await assert.rejects(
+    () => redirGuard("https://api.example.com/paid", { method: "POST" }),
+    (err) => err instanceof X402GuardError && err.code === "X402_REDIRECTED_PAID_RETRY"
+  );
+  assert.equal(sawManualRedirect, true);
+  assert.equal(cpRedir.costKillSwitch.getSnapshot().in_flight_usd, 0);
+  assert.equal(cpRedir.costKillSwitch.getSnapshot().session_spend_usd, 0.05);
 });

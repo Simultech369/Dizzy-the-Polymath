@@ -123,6 +123,7 @@ export interface X402GuardPolicy {
   expectedResourceUrl?: string;
   enforceResourceUrlMatch?: boolean;
   blockRedirected402?: boolean;
+  blockRedirectedPaidRetry?: boolean;
 }
 
 export interface X402InspectionResult {

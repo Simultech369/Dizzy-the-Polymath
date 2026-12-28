@@ -127,6 +127,43 @@ jobs:
           npm run check:dependencies
           npm audit --omit=dev --audit-level=high
 
+  dizzy-control-plane:
+    name: Standalone SDK (@simultech369/dizzy-control-plane)
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v6
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v6
+        with:
+          node-version: "22"
+
+      - name: Verify zero runtime dependencies and ISC license
+        working-directory: packages/dizzy-control-plane
+        run: |
+          node -e '
+            const fs = require("node:fs");
+            const pkg = JSON.parse(fs.readFileSync("package.json", "utf8"));
+            if (Object.keys(pkg.dependencies || {}).length !== 0) throw new Error("Expected zero runtime dependencies");
+            if (Object.keys(pkg.optionalDependencies || {}).length !== 0) throw new Error("Expected zero optional dependencies");
+            if (pkg.license !== "ISC") throw new Error("Expected ISC license matching repository root");
+            console.log("Verified zero-dependency ISC manifest:", pkg.name + "@" + pkg.version);
+          '
+
+      - name: Run SDK Adversarial Test Suite
+        working-directory: packages/dizzy-control-plane
+        run: npm test
+
+      - name: Run Zero-Cost Local x402 Demo
+        working-directory: packages/dizzy-control-plane
+        run: node examples/x402-local-demo.mjs
+
+      - name: Verify npm Tarball Packaging
+        working-directory: packages/dizzy-control-plane
+        run: npm pack --dry-run
+
   attack-suite-advisory:
     name: Optional Automated Attack & Multi-Turn Jailbreak Job
     runs-on: ubuntu-latest

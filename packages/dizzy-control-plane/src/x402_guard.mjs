@@ -485,8 +485,10 @@ export function createX402GuardFetch({
           }
 
           let paidRes;
+          const retryInit =
+            policy.blockRedirectedPaidRetry === true ? { ...(innerInit || {}), redirect: "manual" } : innerInit;
           try {
-            paidRes = await fetchImpl(innerUrl, innerInit);
+            paidRes = await fetchImpl(innerUrl, retryInit);
           } catch (netErr) {
             // Network error/timeout AFTER sending signed authorization: commit reserved spend conservatively
             // so timeout cannot be exploited for double-spend retries.
@@ -495,6 +497,27 @@ export function createX402GuardFetch({
             }
             pendingApproval = null;
             throw netErr;
+          }
+
+          if (policy.blockRedirectedPaidRetry === true && paidRes.status >= 300 && paidRes.status < 400) {
+            if (costKillSwitch && reservationId) {
+              costKillSwitch.settleReservation(reservationId, { actualCostMicros: inspection.estimatedMicros });
+            }
+            pendingApproval = null;
+            const receipt = {
+              schema_version: X402_PAYMENT_GUARD_RECEIPT_SCHEMA,
+              timestamp: new Date().toISOString(),
+              url: targetUrl,
+              verdict: "BLOCKED",
+              http_status: paidRes.status,
+              reasons: ["redirected_paid_retry"],
+            };
+            receipt.evidence_sha256 = sha256Hex(receipt);
+            emitReceipt(receipt);
+            throw new X402GuardError(
+              `Blocked redirect (${paidRes.status}) on signed x402 retry for ${targetUrl}`,
+              { code: "X402_REDIRECTED_PAID_RETRY", receipt }
+            );
           }
 
           const settlement = decodeSettlementFromResponse(paidRes);
@@ -515,6 +538,8 @@ export function createX402GuardFetch({
             url: targetUrl,
             verdict: paidRes.ok ? "SETTLED" : "UPSTREAM_FAILED",
             http_status: paidRes.status,
+            redirected: Boolean(paidRes?.redirected),
+            ...(paidRes?.redirected && paidRes?.url ? { response_url: paidRes.url } : {}),
             selected_option: inspection.selected,
             settled_usd: paidRes.ok ? Number(inspection.estimatedUsd.toFixed(6)) : 0,
             has_bazaar_extension: inspection.hasBazaar,
@@ -635,6 +660,10 @@ export function installOnX402Client(
     if (typeof onReceipt === "function") onReceipt(receipt);
   }
 
+  const hasLifecycleHooks =
+    typeof x402Client.onAfterPaymentCreation === "function" &&
+    typeof x402Client.onPaymentCreationFailure === "function";
+
   // WeakMap keyed by context.paymentRequired -> FIFO queue of pending reservations (GC-safe, concurrency-safe)
   const pendingByReq = new WeakMap();
 
@@ -705,6 +734,15 @@ export function installOnX402Client(
         return { abort: true, reason: `Dizzy CostKillSwitch blocked: ${reserve.reason}` };
       }
       reservationId = reserve.reservationId;
+    }
+
+    if (!hasLifecycleHooks) {
+      // Partial custom client without onAfterPaymentCreation/onPaymentCreationFailure:
+      // settle conservatively immediately so in-flight reservations never leak.
+      if (costKillSwitch && reservationId) {
+        costKillSwitch.settleReservation(reservationId, { actualCostMicros: inspection.estimatedMicros });
+      }
+      return;
     }
 
     const keyObj = context.paymentRequired && typeof context.paymentRequired === "object" ? context.paymentRequired : selectedReq;
