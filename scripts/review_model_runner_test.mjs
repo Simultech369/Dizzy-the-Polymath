@@ -453,4 +453,67 @@ assert.equal(notEnough.counts.reviews, 1);
 assert.equal(notEnough.counts.skipped_reviews, 2);
 assert.equal(notEnough.state_transition, "ready-for-review");
 
+// Item 1: Bounded 1-shot JSON parse-repair retry for local_fast reviews
+{
+  let repairAttempts = 0;
+  const repaired = await executeReviewerModelReview({
+    plan,
+    reviewer: { role_key: "lfm3_local", primary_model: "lfm3:1.7b", lens: "fast edge" },
+    diffText: "diff --git a/x.js b/x.js\n+const ok = true;",
+    reviewProfile: "local_fast",
+    timeoutMs: 60_000,
+    maxTokens: 900,
+    maxFindings: 3,
+    generateText: async () => {
+      repairAttempts += 1;
+      if (repairAttempts === 1) {
+        return "{\"summary\":\"truncated\",\"findings\":[{\"severity\":\"high\",\"claim\":\"unclosed";
+      }
+      return "{\"summary\":\"Repaired compact JSON\",\"findings\":[],\"disagreements\":[],\"state_transition\":\"ready-for-review\"}";
+    },
+  });
+  assert.equal(repairAttempts, 2, "Truncated JSON in local_fast must trigger exactly 1 bounded repair retry");
+  assert.equal(repaired.status, "submitted");
+  assert.equal(repaired.parse_retry_attempted, true);
+  assert.equal(repaired.parse_retry_succeeded, true);
+  assert.equal(repaired.summary, "Repaired compact JSON");
+
+  // Double-malformed output fails closed after exactly 1 retry (never loops)
+  let failingAttempts = 0;
+  const failedTwice = await executeReviewerModelReview({
+    plan,
+    reviewer: { role_key: "lfm3_local", primary_model: "lfm3:1.7b", lens: "fast edge" },
+    diffText: "diff --git a/x.js b/x.js\n+const ok = true;",
+    reviewProfile: "local_fast",
+    timeoutMs: 60_000,
+    generateText: async () => {
+      failingAttempts += 1;
+      return "{\"summary\":\"still truncated";
+    },
+  });
+  assert.equal(failingAttempts, 2, "Bounded repair retry must stop after 1 retry");
+  assert.equal(failedTwice.status, "failed");
+  assert.equal(failedTwice.failure_stage, "parse");
+  assert.equal(failedTwice.parse_retry_attempted, true);
+  assert.equal(failedTwice.parse_retry_succeeded, false);
+
+  // Insufficient remaining timeout budget skips repair retry
+  let skippedRetryAttempts = 0;
+  const noBudgetRetry = await executeReviewerModelReview({
+    plan,
+    reviewer: { role_key: "lfm3_local", primary_model: "lfm3:1.7b", lens: "fast edge" },
+    diffText: "diff",
+    reviewProfile: "local_fast",
+    timeoutMs: 5_000,
+    parseRetryMinRemainingMs: 10_000,
+    generateText: async () => {
+      skippedRetryAttempts += 1;
+      return "{bad json";
+    },
+  });
+  assert.equal(skippedRetryAttempts, 1, "Repair retry must be skipped when remaining time budget is below threshold");
+  assert.equal(noBudgetRetry.status, "failed");
+  assert.equal(noBudgetRetry.parse_retry_attempted, false);
+}
+
 console.log("MODEL_REVIEW_RUNNER_TESTS_OK");

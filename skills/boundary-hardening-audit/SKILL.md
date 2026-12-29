@@ -1,0 +1,11 @@
+---
+name: boundary-hardening-audit
+description: Audit and harden Dizzy control-plane boundaries across idempotency, mass-assignment guards, trust-zone memory expiry, full-document poison scanning, and fail-closed workflow state machines.
+---
+
+- Mutate-route mass-assignment and prototype pollution: validate every mutating POST body through `lib/mutate_guard.mjs` (`createMutateFieldGuard` + `validateMutatePayload`), rejecting `__proto__`, `constructor`, `prototype`, unknown top-level keys, and privileged escalation fields (`authority`, `workflow_state`, `approved_by`, `bypass_hitl`, `trust_zone` unless explicitly scoped).
+- Restart-durable route idempotency: canonicalize payload fingerprints with depth-bounded `canonicalStableJson`, enforce lock-ownership tokens on in-flight `409 IDEMPOTENCY_IN_FLIGHT` slots, persist 2xx responses via SQLite WAL (with atomic JSONL fallback) so replays survive daemon restarts, and fail closed (`409 IDEMPOTENCY_KEY_CONFLICT`) on mismatched payloads or corrupt cache rows.
+- Trust-zone memory expiry and cross-zone isolation: round-trip `expires_at` and `archive_reason` through Markdown frontmatter, enforce zone TTL ceilings (`paid_public <= 7d`, `outside_contact <= 1d`, `trusted_collaborator <= 90d`), and ensure `MUST_INCLUDE` context slots never bypass `FORBIDDEN` cross-zone leakage checks.
+- Full-document poison scanning and provenance alignment: run prompt-injection hygiene scans against the full un-truncated source document before slicing excerpts, and compute `chunk_id` + `line_range` in exact line-space matching the returned `context_packets`.
+- Fail-closed explicit state machines: route multi-step flows (`human_approval`, `streaming`, `export_verify`, `policy_containment`, `consensus_rehearsal`, `consistency_boundary_promotion`) through `FiniteWorkflowMachine` in `lib/workflow_state_machines.mjs`, reject illegal jumps with `IllegalWorkflowTransitionError` (`409`), and fail closed when persisted state JSON is corrupt or stale.
+- Verification suite after any boundary change: run `npm run test:mutate-guard`, `npm run test:memory-expiry-sieve`, `npm run test:workflow-states`, `npm run test:consistency-boundary`, `npm run check:active-policy`, and `npm run test:dashboard-safety`.

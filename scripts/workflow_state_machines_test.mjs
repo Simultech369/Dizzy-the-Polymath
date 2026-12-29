@@ -14,16 +14,24 @@ import {
   STREAMING_STATES,
   EXPORT_VERIFY_STATES,
   POLICY_CONTAINMENT_STATES,
+  CONSENSUS_REHEARSAL_STATES,
+  CONSISTENCY_BOUNDARY_STATES,
   IllegalWorkflowTransitionError,
   createHumanApprovalStateMachine,
   createStreamStateMachine,
   createExportVerifyStateMachine,
   createPolicyContainmentStateMachine,
+  createConsensusRehearsalStateMachine,
+  createConsistencyBoundaryStateMachine,
 } from "../lib/workflow_state_machines.mjs";
 import { HitlApprovalGateway } from "../lib/hitl_approval_gateway.mjs";
 import { StreamingLatencyTracker } from "../lib/sse_stream.mjs";
 import { ActivePolicyEngine } from "../lib/active_policy_engine.mjs";
-import { exportClientContinuity } from "../lib/client_continuity.mjs";
+import { exportClientContinuity, revokeClientContinuityExport, verifyClientContinuityExport } from "../lib/client_continuity.mjs";
+import { getConsensusState, signOffOperator, vetoOperator, initializeNewProposal } from "../lib/consensus.mjs";
+import { createConsistencyBoundaryMachine, transitionConsistencyState, validateConsistencyTransition } from "../lib/consistency_boundary.mjs";
+import { getSeatReviewBudget } from "../lib/model_router.mjs";
+import { startServer } from "../agent_server.mjs";
 
 console.log("=== Phase 0.5: Explicit Workflow State Machines & Crash Resume Suite ===");
 
@@ -353,9 +361,343 @@ try {
   assert.equal(exportSnap.workflow_state, EXPORT_VERIFY_STATES.EXPORTED);
   assert.match(exportSnap.export_sha256, /^[a-f0-9]{64}$/);
   assert.equal(exportSnap.export_transition_receipt.to_state, EXPORT_VERIFY_STATES.EXPORTED);
+
+  // verifyClientContinuityExport: valid (including key-reordered) -> verified, tampered -> verification_failed, revoked -> fail closed
+  const reorderedSnap = Object.fromEntries(Object.entries(exportSnap).reverse());
+  const verifiedSnap = verifyClientContinuityExport(reorderedSnap);
+  assert.equal(verifiedSnap.ok, true);
+  assert.equal(verifiedSnap.verified, true);
+  assert.equal(verifiedSnap.workflow_state, EXPORT_VERIFY_STATES.VERIFIED);
+  assert.equal(verifiedSnap.verification_receipt.from_state, EXPORT_VERIFY_STATES.EXPORTED);
+  assert.equal(verifiedSnap.verification_receipt.to_state, EXPORT_VERIFY_STATES.VERIFIED);
+
+  const tamperedSnap = { ...exportSnap, counts: { history_rows: 999, conversation_rows: 0 } };
+  const tamperedRes = verifyClientContinuityExport(tamperedSnap);
+  assert.equal(tamperedRes.ok, false);
+  assert.equal(tamperedRes.verified, false);
+  assert.equal(tamperedRes.workflow_state, EXPORT_VERIFY_STATES.VERIFICATION_FAILED);
+  assert.equal(tamperedRes.error, "EXPORT_DIGEST_MISMATCH");
+  assert.equal(tamperedRes.verification_receipt.to_state, EXPORT_VERIFY_STATES.VERIFICATION_FAILED);
+
+  const revokedRes = verifyClientContinuityExport({ ...exportSnap, workflow_state: EXPORT_VERIFY_STATES.REVOKED });
+  assert.equal(revokedRes.ok, false);
+  assert.equal(revokedRes.workflow_state, EXPORT_VERIFY_STATES.REVOKED);
+  assert.equal(revokedRes.error, "EXPORT_REVOKED");
+
+  const draftRes = verifyClientContinuityExport({ ...exportSnap, workflow_state: EXPORT_VERIFY_STATES.DRAFT });
+  assert.equal(draftRes.ok, false);
+  assert.equal(draftRes.workflow_state, EXPORT_VERIFY_STATES.VERIFICATION_FAILED);
+  assert.equal(draftRes.error, "EXPORT_NOT_FINALIZED");
+
+  const protoRes = verifyClientContinuityExport(JSON.parse('{"__proto__":{"admin":true},"schema_version":"dizzy.client_continuity.export.v1"}'));
+  assert.equal(protoRes.ok, false);
+  assert.equal(protoRes.error, "PROTOTYPE_POLLUTION_REJECTED");
+
+  // Fail-closed depth limit (>20 levels) & export_verify FSM guards & forged export_transition_receipt
+  let deepObj = { leaf: "ok" };
+  for (let i = 0; i < 25; i += 1) deepObj = { nested: deepObj };
+  const deepRes = verifyClientContinuityExport({ ...exportSnap, extra_deep: deepObj });
+  assert.equal(deepRes.ok, false);
+  assert.equal(deepRes.error, "PAYLOAD_MAX_DEPTH_EXCEEDED");
+
+  const failedStateRes = verifyClientContinuityExport({ ...exportSnap, workflow_state: EXPORT_VERIFY_STATES.VERIFICATION_FAILED });
+  assert.equal(failedStateRes.ok, false);
+  assert.equal(failedStateRes.workflow_state, EXPORT_VERIFY_STATES.VERIFICATION_FAILED);
+  assert.equal(failedStateRes.error, "EXPORT_VERIFICATION_FAILED_REQUIRES_REEXPORT");
+
+  const { workflow_state: _omitState, ...missingStateSnap } = exportSnap;
+  const missingStateRes = verifyClientContinuityExport(missingStateSnap);
+  assert.equal(missingStateRes.ok, false);
+  assert.equal(missingStateRes.error, "INVALID_EXPORT_WORKFLOW_STATE");
+
+  const forgedReceiptRes = verifyClientContinuityExport({
+    ...exportSnap,
+    export_transition_receipt: {
+      ...exportSnap.export_transition_receipt,
+      metadata: {
+        ...exportSnap.export_transition_receipt.metadata,
+        conversation_key: "forged_other_client",
+      },
+    },
+  });
+  assert.equal(forgedReceiptRes.ok, false);
+  assert.equal(forgedReceiptRes.error, "FORGED_EXPORT_TRANSITION_RECEIPT");
+
+  // Prototype-safe lookup in getSeatReviewBudget
+  assert.equal(getSeatReviewBudget("constructor").timeout_ms, 180_000);
+  assert.equal(getSeatReviewBudget("toString").latency_tier, "unknown");
 } finally {
   fs.rmSync(policyTmpDir, { recursive: true, force: true });
 }
-console.log("  [PASS] policy_containment FSM & ActivePolicyEngine integration verified.");
+console.log("  [PASS] policy_containment & export_verify verification round-trip verified.");
+
+// 6. Consensus Rehearsal State Machine (lib/consensus.mjs)
+console.log("[Test 6] Verifying consensus_rehearsal FSM and illegal vetoed -> consensus_reached jump rejection...");
+const crm = createConsensusRehearsalStateMachine({ proposalId: "prop_unit_01" });
+assert.equal(crm.state, CONSENSUS_REHEARSAL_STATES.AWAITING_OPERATOR);
+crm.transition(CONSENSUS_REHEARSAL_STATES.VETOED);
+assert.throws(
+  () => crm.transition(CONSENSUS_REHEARSAL_STATES.CONSENSUS_REACHED),
+  (err) => err instanceof IllegalWorkflowTransitionError && err.fromState === "vetoed" && err.toState === "consensus_reached"
+);
+
+const consensusTmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "dizzy-consensus-fsm-"));
+const consensusStatePath = path.join(consensusTmpDir, "consensus_state.json");
+const prevConsensusEnv = process.env.DIZZY_CONSENSUS_STATE_PATH;
+process.env.DIZZY_CONSENSUS_STATE_PATH = consensusStatePath;
+try {
+  const initState = getConsensusState();
+  assert.equal(initState.workflow_state, CONSENSUS_REHEARSAL_STATES.AWAITING_OPERATOR);
+  const signed = signOffOperator();
+  assert.equal(signed.ok, true);
+  assert.equal(signed.workflow_state, CONSENSUS_REHEARSAL_STATES.CONSENSUS_REACHED);
+  // Duplicate sign-off from consensus_reached -> consensus_reached is forbidden
+  assert.throws(
+    () => signOffOperator(),
+    (err) => err instanceof IllegalWorkflowTransitionError && err.fromState === "consensus_reached"
+  );
+  const vetoed = vetoOperator();
+  assert.equal(vetoed.ok, true);
+  assert.equal(vetoed.workflow_state, CONSENSUS_REHEARSAL_STATES.VETOED);
+  // Illegal jump: vetoed -> consensus_reached without initializeNewProposal MUST throw
+  assert.throws(
+    () => signOffOperator(),
+    (err) => err instanceof IllegalWorkflowTransitionError && err.fromState === "vetoed" && err.toState === "consensus_reached"
+  );
+  const reset = initializeNewProposal();
+  assert.equal(reset.ok, true);
+  assert.equal(reset.workflow_state, CONSENSUS_REHEARSAL_STATES.AWAITING_OPERATOR);
+  assert.ok(String(reset.proposal_id || "").startsWith("consensus_rehearsal_"), "proposal_id must persist on initializeNewProposal");
+  const resigned = signOffOperator();
+  assert.equal(resigned.ok, true);
+  assert.equal(resigned.workflow_state, CONSENSUS_REHEARSAL_STATES.CONSENSUS_REACHED);
+  assert.equal(resigned.proposal_id, reset.proposal_id);
+
+  // Fail-closed on corrupt disk JSON without overwriting corrupt evidence on read
+  const corruptRaw = "{corrupt_consensus_json";
+  fs.writeFileSync(consensusStatePath, corruptRaw, "utf8");
+  const origErr = console.error;
+  try {
+    console.error = () => {};
+    const corruptState = getConsensusState();
+    assert.equal(corruptState.ok, false);
+    assert.equal(corruptState.corrupt_state, true);
+    assert.equal(corruptState.workflow_state, CONSENSUS_REHEARSAL_STATES.VETOED);
+    assert.equal(fs.readFileSync(consensusStatePath, "utf8"), corruptRaw, "Corrupt consensus state file must not be overwritten during read");
+    assert.throws(
+      () => signOffOperator(),
+      (err) => err instanceof IllegalWorkflowTransitionError && err.fromState === "vetoed"
+    );
+  } finally {
+    console.error = origErr;
+  }
+
+  // Stale/tampered workflow_state: awaiting_operator with Vetoed status must fail closed to vetoed
+  fs.writeFileSync(consensusStatePath, JSON.stringify({
+    workflow_state: "awaiting_operator",
+    consensus_status: "Vetoed",
+    signing_chain: { codex: "VETOED", openclaude: "VETOED", antigravity: "VETOED" },
+  }), "utf8");
+  assert.equal(getConsensusState().workflow_state, CONSENSUS_REHEARSAL_STATES.VETOED);
+} finally {
+  if (prevConsensusEnv === undefined) delete process.env.DIZZY_CONSENSUS_STATE_PATH;
+  else process.env.DIZZY_CONSENSUS_STATE_PATH = prevConsensusEnv;
+  fs.rmSync(consensusTmpDir, { recursive: true, force: true });
+}
+console.log("  [PASS] consensus_rehearsal FSM & lib/consensus.mjs transitions verified.");
+
+// 7. Consistency Boundary State Machine (lib/consistency_boundary.mjs)
+console.log("[Test 7] Verifying consistency_boundary_promotion FSM & leapfrog rejection...");
+const nullEv = validateConsistencyTransition(
+  CONSISTENCY_BOUNDARY_STATES.SYNTHETIC_REHEARSAL,
+  CONSISTENCY_BOUNDARY_STATES.LOCAL_RECEIPT_VERIFIED,
+  null
+);
+assert.equal(nullEv.allowed, false);
+const cbm = createConsistencyBoundaryMachine({ claimId: "claim_fsm_01" });
+assert.equal(cbm.state, CONSISTENCY_BOUNDARY_STATES.SYNTHETIC_REHEARSAL);
+assert.throws(
+  () => transitionConsistencyState(cbm, CONSISTENCY_BOUNDARY_STATES.GLOBAL_CONSENSUS_FINALIZED, {
+    tx_hash: "0xabc",
+    dual_control_approved: true,
+  }),
+  (err) => err instanceof IllegalWorkflowTransitionError
+    && err.fromState === "SYNTHETIC_REHEARSAL"
+    && err.toState === "GLOBAL_CONSENSUS_FINALIZED"
+);
+const localProm = transitionConsistencyState(cbm, CONSISTENCY_BOUNDARY_STATES.LOCAL_RECEIPT_VERIFIED, {
+  evidence_sha256: "b".repeat(64),
+  verdict: "VERIFIED_PASSED",
+  orchestration_faults: 0,
+});
+assert.equal(localProm.to_class, CONSISTENCY_BOUNDARY_STATES.LOCAL_RECEIPT_VERIFIED);
+assert.match(localProm.transition_receipt.receipt_sha256, /^[a-f0-9]{64}$/);
+const finalProm = transitionConsistencyState(cbm, CONSISTENCY_BOUNDARY_STATES.GLOBAL_CONSENSUS_FINALIZED, {
+  tx_hash: "0xdef456",
+  dual_control_approved: true,
+});
+assert.equal(finalProm.to_class, CONSISTENCY_BOUNDARY_STATES.GLOBAL_CONSENSUS_FINALIZED);
+const demoted = transitionConsistencyState(cbm, CONSISTENCY_BOUNDARY_STATES.SYNTHETIC_REHEARSAL, {
+  downgrade_reason: "circuit_breaker_tripped",
+});
+assert.equal(demoted.to_class, CONSISTENCY_BOUNDARY_STATES.SYNTHETIC_REHEARSAL);
+const standaloneCbm = createConsistencyBoundaryStateMachine({ claimId: "claim_fsm_02" });
+assert.equal(standaloneCbm.canTransitionTo(CONSISTENCY_BOUNDARY_STATES.GLOBAL_CONSENSUS_FINALIZED), false);
+console.log("  [PASS] consistency_boundary_promotion FSM & cryptographic evidence barriers verified.");
+
+// 8. Live HTTP Route Check: POST /api/operator-continuity/verify & GET /api/dashboard-data cognitive_memory
+console.log("[Test 8] Verifying live HTTP /api/operator-continuity/verify & /api/dashboard-data cognitive_memory...");
+const httpTmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "dizzy-fsm-http-"));
+const authToken = "workflow-fsm-http-token-0123456789abcdef";
+const prevDash = process.env.DIZZY_DASHBOARD_ENABLED;
+process.env.DIZZY_DASHBOARD_ENABLED = "1";
+const srv = await startServer({
+  port: 0,
+  host: "127.0.0.1",
+  authToken,
+  hitlLedgerDir: path.join(httpTmpDir, "hitl"),
+  auditLedgerPath: path.join(httpTmpDir, "audit.jsonl"),
+  idempotencyDbPath: path.join(httpTmpDir, "idemp.sqlite"),
+  exportRevocationLogPath: path.join(httpTmpDir, "revoked_exports.jsonl"),
+});
+try {
+  const addr = srv.server.address();
+  const baseUrl = `http://127.0.0.1:${addr.port}`;
+  const headers = {
+    Authorization: `Bearer ${authToken}`,
+    "Content-Type": "application/json",
+  };
+  const dashRes = await fetch(`${baseUrl}/api/dashboard-data`, { headers });
+  assert.equal(dashRes.status, 200);
+  const dashBody = await dashRes.json();
+  assert.equal(dashBody.ok, true);
+  assert.equal(dashBody.cognitive_memory?.schema_version, "dizzy.cognitive_memory_telemetry.v1");
+  assert.equal(dashBody.cognitive_memory?.by_zone?.paid_public?.ttl_ceiling_days, 7);
+  assert.equal(dashBody.cognitive_memory?.by_zone?.outside_contact?.ttl_ceiling_days, 1);
+
+  const exportRes = await fetch(`${baseUrl}/api/operator-continuity/export?conversation_key=client_fsm_test`, { headers });
+  assert.equal(exportRes.status, 200);
+  const exported = await exportRes.json();
+  assert.equal(exported.workflow_state, EXPORT_VERIFY_STATES.EXPORTED);
+
+  const verifyOk = await fetch(`${baseUrl}/api/operator-continuity/verify`, {
+    method: "POST",
+    headers,
+    body: JSON.stringify({ snapshot: exported }),
+  });
+  assert.equal(verifyOk.status, 200);
+  const verifyOkBody = await verifyOk.json();
+  assert.equal(verifyOkBody.verified, true);
+  assert.equal(verifyOkBody.workflow_state, EXPORT_VERIFY_STATES.VERIFIED);
+
+  const verifyTampered = await fetch(`${baseUrl}/api/operator-continuity/verify`, {
+    method: "POST",
+    headers,
+    body: JSON.stringify({ snapshot: { ...exported, scope: "tampered_scope" } }),
+  });
+  assert.equal(verifyTampered.status, 422);
+  const verifyTamperedBody = await verifyTampered.json();
+  assert.equal(verifyTamperedBody.verified, false);
+  assert.equal(verifyTamperedBody.workflow_state, EXPORT_VERIFY_STATES.VERIFICATION_FAILED);
+  assert.equal(verifyTamperedBody.error, "EXPORT_DIGEST_MISMATCH");
+
+  const verifyExtraField = await fetch(`${baseUrl}/api/operator-continuity/verify`, {
+    method: "POST",
+    headers,
+    body: JSON.stringify({ snapshot: exported, verified: true }),
+  });
+  assert.equal(verifyExtraField.status, 400);
+
+  // Durable export revocation ledger: confirm required -> revoke -> replaying old exported copy fails closed with 409 EXPORT_REVOKED
+  const revokeNoConfirm = await fetch(`${baseUrl}/api/operator-continuity/revoke-export`, {
+    method: "POST",
+    headers,
+    body: JSON.stringify({ export_sha256: exported.export_sha256, conversation_key: exported.conversation_key }),
+  });
+  assert.equal(revokeNoConfirm.status, 400);
+  assert.equal((await revokeNoConfirm.json()).code, "EXPORT_REVOKE_CONFIRM_REQUIRED");
+
+  const revokeOk = await fetch(`${baseUrl}/api/operator-continuity/revoke-export`, {
+    method: "POST",
+    headers,
+    body: JSON.stringify({
+      export_sha256: exported.export_sha256,
+      conversation_key: exported.conversation_key,
+      reason: "test_permanent_revocation",
+      confirm: true,
+    }),
+  });
+  assert.equal(revokeOk.status, 200);
+  const revokeOkBody = await revokeOk.json();
+  assert.equal(revokeOkBody.revoked, true);
+  assert.equal(revokeOkBody.already_revoked, false);
+  assert.equal(revokeOkBody.workflow_state, EXPORT_VERIFY_STATES.REVOKED);
+  assert.equal(revokeOkBody.revocation_receipt.to_state, EXPORT_VERIFY_STATES.REVOKED);
+
+  // Idempotent second revocation
+  const revokeAgain = await fetch(`${baseUrl}/api/operator-continuity/revoke-export`, {
+    method: "POST",
+    headers,
+    body: JSON.stringify({
+      export_sha256: exported.export_sha256,
+      confirm: true,
+    }),
+  });
+  assert.equal(revokeAgain.status, 200);
+  assert.equal((await revokeAgain.json()).already_revoked, true);
+
+  // Re-submitting the original untouched exported snapshot must now FAIL CLOSED with 409 EXPORT_REVOKED
+  const replayRevoked = await fetch(`${baseUrl}/api/operator-continuity/verify`, {
+    method: "POST",
+    headers,
+    body: JSON.stringify({ snapshot: exported }),
+  });
+  assert.equal(replayRevoked.status, 409);
+  const replayRevokedBody = await replayRevoked.json();
+  assert.equal(replayRevokedBody.verified, false);
+  assert.equal(replayRevokedBody.workflow_state, EXPORT_VERIFY_STATES.REVOKED);
+  assert.equal(replayRevokedBody.error, "EXPORT_REVOKED");
+
+  // Corrupt revocation ledger fails closed on both verify and revoke
+  const corruptRevLog = path.join(httpTmpDir, "corrupt_revoked_exports.jsonl");
+  fs.writeFileSync(corruptRevLog, "{corrupt_jsonl_line\n", "utf8");
+  const corruptVerify = verifyClientContinuityExport(exported, { revocationLogPath: corruptRevLog });
+  assert.equal(corruptVerify.verified, false);
+  assert.equal(corruptVerify.error, "EXPORT_REVOCATION_LOG_CORRUPT");
+  const corruptRevoke = await revokeClientContinuityExport({
+    export_sha256: exported.export_sha256,
+    revocationLogPath: corruptRevLog,
+  });
+  assert.equal(corruptRevoke.ok, false);
+  assert.equal(corruptRevoke.error, "EXPORT_REVOCATION_LOG_CORRUPT");
+
+  // Concurrent revocations on a fresh nested path serialize cleanly via createLock (zero duplicate rows)
+  const nestedRevLog = path.join(httpTmpDir, "nested_fresh_dir", "sub", "revoked_exports.jsonl");
+  const digestB = "b".repeat(64);
+  const [concA, concB] = await Promise.all([
+    revokeClientContinuityExport({ export_sha256: digestB, reason: "concurrent_a", revocationLogPath: nestedRevLog }),
+    revokeClientContinuityExport({ export_sha256: digestB, reason: "concurrent_b", revocationLogPath: nestedRevLog }),
+  ]);
+  assert.equal(concA.revoked, true);
+  assert.equal(concB.revoked, true);
+  const revLines = fs.readFileSync(nestedRevLog, "utf8").split(/\r?\n/).filter(Boolean);
+  assert.equal(revLines.length, 1, "Concurrent revocations must serialize and append exactly 1 row");
+  assert.equal(concA.revocation_receipt.receipt_sha256, concB.revocation_receipt.receipt_sha256);
+
+  // Non-string reason rejected with 400
+  const badReasonRes = await fetch(`${baseUrl}/api/operator-continuity/revoke-export`, {
+    method: "POST",
+    headers,
+    body: JSON.stringify({ export_sha256: digestB, reason: { bad: 1 }, confirm: true }),
+  });
+  assert.equal(badReasonRes.status, 400);
+
+  console.log("  [PASS] Live HTTP /api/operator-continuity/verify, /revoke-export durable ledger, and /api/dashboard-data cognitive_memory verified.");
+} finally {
+  if (prevDash === undefined) delete process.env.DIZZY_DASHBOARD_ENABLED;
+  else process.env.DIZZY_DASHBOARD_ENABLED = prevDash;
+  await srv.stop();
+  fs.rmSync(httpTmpDir, { recursive: true, force: true });
+}
 
 console.log("\nWORKFLOW_STATE_MACHINES_TESTS_OK\n");

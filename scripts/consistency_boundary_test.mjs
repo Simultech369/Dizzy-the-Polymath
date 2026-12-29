@@ -17,7 +17,10 @@ import {
   createConsistencyExportVoucher,
   verifyConsistencyExportVoucher,
   CONSISTENCY_EXPORT_VOUCHER_SCHEMA,
+  createConsistencyBoundaryMachine,
+  transitionConsistencyState,
 } from "../lib/consistency_boundary.mjs";
+import { IllegalWorkflowTransitionError } from "../lib/workflow_state_machines.mjs";
 
 import {
   createTrajectoryContractReceipt,
@@ -214,6 +217,30 @@ const tamperedVoucher = { ...finalizedVoucher, consistency_class: CONSISTENCY_CL
 assert.equal(verifyConsistencyExportVoucher(tamperedVoucher, sampleExportPayload), false, "Tampered voucher properties must fail");
 
 console.log("✓ Consistency export vouchers sealed with cryptographic offline verification.");
+
+// 7. FiniteWorkflowMachine Binding & Illegal Jump Guard
+console.log("\nTest 7: FiniteWorkflowMachine Binding & Illegal Jump Guard...");
+const machine = createConsistencyBoundaryMachine({ claimId: "claim_boundary_fsm_1" });
+assert.equal(machine.state, CONSISTENCY_CLASSES.SYNTHETIC_REHEARSAL);
+assert.throws(
+  () => transitionConsistencyState(machine, CONSISTENCY_CLASSES.GLOBAL_CONSENSUS_FINALIZED, {
+    tx_hash: "0x999",
+    dual_control_approved: true,
+  }),
+  (err) => err instanceof IllegalWorkflowTransitionError && err.code === "ILLEGAL_STATE_TRANSITION"
+);
+const step1 = transitionConsistencyState(machine, CONSISTENCY_CLASSES.LOCAL_RECEIPT_VERIFIED, {
+  evidence_sha256: "f".repeat(64),
+  verdict: "VERIFIED_PASSED",
+});
+assert.equal(step1.to_class, CONSISTENCY_CLASSES.LOCAL_RECEIPT_VERIFIED);
+const step2 = transitionConsistencyState(machine, CONSISTENCY_CLASSES.GLOBAL_CONSENSUS_FINALIZED, {
+  tx_hash: "0x999",
+  dual_control_approved: true,
+});
+assert.equal(step2.to_class, CONSISTENCY_CLASSES.GLOBAL_CONSENSUS_FINALIZED);
+assert.equal(machine.history.length, 2);
+console.log("✓ FiniteWorkflowMachine transition receipts & leapfrog rejection verified.");
 
 console.log("\n==================================================");
 console.log("   ALL CONSISTENCY BOUNDARY TESTS PASSED!        ");

@@ -283,7 +283,55 @@ try {
     assert.equal(step.linked_receipt_sha256, json.receipt.output_sha256);
     assert.equal(step.metadata.input_sha256, json.receipt.input_sha256);
     assert.equal(step.metadata.seat_id, "qwen_local");
+    assert.equal(step.metadata.latency_tier, "slow_cpu_7b");
     assert.equal(JSON.stringify(step).includes("diff --git"), false, "audit ledger must not store raw diff text");
+  }
+
+  // Item 2: Seat latency-tier calibrated timeout & diff-budget clamp
+  {
+    executorMode = "success";
+    const bigDiff = `diff --git a/large.js b/large.js\n+${"a".repeat(5200)}`;
+    const { response: qwenRes, json: qwenJson } = await jsonPost(base, {
+      selection: { seat_id: "qwen_local", harness_id: "dizzy_json_review" },
+      subject: "large diff clamp",
+      supplied_text: bigDiff,
+    });
+    assertStatus(qwenRes, 200, "slow_cpu_7b large diff clamped honestly");
+    assert.equal(executorCalls.at(-1).timeoutMs, 180000);
+    assert.equal(executorCalls.at(-1).maxDiffChars, 4000, "slow_cpu_7b should clamp diff budget to 4000 chars");
+    assert.equal(qwenJson.receipt.input_truncated, true);
+    assert.equal(qwenJson.receipt.reviewed_chars, 4000);
+    assert.equal(qwenJson.receipt.omitted_chars, bigDiff.length - 4000);
+    assert.equal(qwenJson.receipt.omitted_reason, "seat_latency_tier_diff_clamp");
+
+    const { response: lfmRes, json: lfmJson } = await jsonPost(base, {
+      selection: { seat_id: "lfm3_local", harness_id: "dizzy_json_review" },
+      subject: "fast edge budget",
+      supplied_text: bigDiff,
+    });
+    assertStatus(lfmRes, 200, "fast_edge accepts 5.2KB diff without truncation");
+    assert.equal(executorCalls.at(-1).timeoutMs, 90000, "fast_edge should use 90s calibrated timeout");
+    assert.equal(executorCalls.at(-1).maxDiffChars, bigDiff.length, "fast_edge 6000-char ceiling fits 5.2KB diff");
+    assert.equal(lfmJson.receipt.input_truncated, false);
+    assert.equal(typeof lfmJson.receipt.elapsed_ms, "number");
+    assert.ok(lfmJson.receipt.elapsed_ms >= 0, "receipt must include observed elapsed_ms");
+
+    // Empirical seat latency telemetry surfaced via /api/operator/router-divisions
+    const divRes = await fetch(`${base}/api/operator/router-divisions`, {
+      headers: { authorization: `Bearer ${TOKEN}` },
+    });
+    assertStatus(divRes, 200, "router divisions empirical seat latency telemetry");
+    assert.equal(divRes.headers.get("cache-control"), "no-store", "router-divisions must send Cache-Control: no-store");
+    const divJson = await divRes.json();
+    const qwenCombo = divJson.review_combinations.find((c) => c.seat_id === "qwen_local");
+    const lfmCombo = divJson.review_combinations.find((c) => c.seat_id === "lfm3_local");
+    assert.ok(qwenCombo?.observed_latency?.sample_count >= 2, "qwen_local should record empirical latency samples");
+    assert.ok(qwenCombo.observed_latency.timeout_or_fail_count >= 1, "qwen_local should reflect skipped/failed runs");
+    assert.equal(qwenCombo.observed_latency.cold_start_risk, true, "timeout/fail runs should flag cold_start_risk");
+    assert.ok(lfmCombo?.observed_latency?.submitted_count >= 1, "lfm3_local should record submitted latency sample");
+    assert.equal(typeof lfmCombo.observed_latency.last_elapsed_ms, "number");
+    assert.equal(lfmCombo.observed_latency.last_elapsed_ms, lfmJson.receipt.elapsed_ms, "last_elapsed_ms must reflect the newest run, not oldest");
+    assert.equal(lfmJson.receipt.omitted_reason, "none");
   }
 } finally {
   await runtime.stop();
