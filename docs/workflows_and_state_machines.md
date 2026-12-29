@@ -31,11 +31,12 @@ Executable state-machine definitions live in [`lib/workflow_state_machines.mjs`]
 | `pii_safe_external_inference` | Dizzy | `raw_input -> egress_zone_checked -> masked_placeholders -> hosted_call -> rehydrated \| blocked_private_leak` | `dizzy.pii_inference_proxy_receipt.v1` | `npm run test:pii-proxy` |
 | `external_event_triggers` | Dizzy | `event_received -> code_filtered -> subscribed_worker_routed \| model_triaged \| dropped_noise` | `dizzy.event_trigger_receipt.v1` | `npm run test:event-triggers` |
 | `worker_job_queue` | Dizzy | `queued -> running -> succeeded \| retry_scheduled \| dead` | Redis/local queue + `runtime/dlq/*.jsonl` | `npm test` |
-| `consistency_boundary_promotion` | Dizzy + CouncilEngine | `SYNTHETIC_REHEARSAL -> LOCAL_RECEIPT_VERIFIED -> GLOBAL_CONSENSUS_FINALIZED` | `dizzy.trajectory_contract_receipt.v1` | `npm run test:consistency-boundary` |
+| `consistency_boundary_promotion` | Dizzy + CouncilEngine | `SYNTHETIC_REHEARSAL -> LOCAL_RECEIPT_VERIFIED -> GLOBAL_CONSENSUS_FINALIZED` | `dizzy.trajectory_contract_receipt.v1` + `dizzy.workflow_transition_receipt.v1` | `npm run test:consistency-boundary` |
 | `council_verification_bridge` | Dizzy + CouncilEngine | `queued -> verifying -> waiting_for_approval -> approved \| rejected \| blocked` | `dizzy.node_python_council_bridge_contract.v1` | `npm run test:dizzy-council-contract` |
 | `client_continuity_retention` | Dizzy | `clean_start -> reused_scoped_context -> exported \| pruned_expired \| deleted_by_operator` | `runtime/continuity/*.json` | `npm test` |
-| `export_verify` | Dizzy | `draft -> exported -> verified \| verification_failed \| revoked` | `dizzy.workflow_transition_receipt.v1` | `npm run test:workflow-states` |
+| `export_verify` | Dizzy | `draft -> exported -> verified \| verification_failed \| revoked` | `dizzy.workflow_transition_receipt.v1` (`POST /api/operator-continuity/verify`) | `npm run test:workflow-states` |
 | `policy_containment` | Dizzy | `normal -> contained -> resolved -> normal \| contained` | `runtime/active_policy_state.json` | `npm run test:workflow-states && npm run check:active-policy` |
+| `consensus_rehearsal` | Dizzy | `awaiting_operator -> consensus_reached \| vetoed -> awaiting_operator` | `runtime/consensus_state.json` | `npm run test:workflow-states && npm run check:safety` |
 | `dashboard_ui_lifecycle` | Dizzy | `booting -> checking_session -> loading_data -> ready \| degraded_offline \| auth_required` | Browser `localStorage` prefs + session cookie | `npm run test:dashboard-public-surface` |
 
 ---

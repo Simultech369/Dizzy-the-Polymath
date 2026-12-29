@@ -10,6 +10,7 @@ import { buildCapabilityReceipt, getTrustZoneCapabilities, handleIncomingMessage
 import { buildClientConversationKey, conversationPathForKey, deleteClientContinuity, executionHistoryPath, exportClientContinuity, pruneExpiredClientContinuity } from "./lib/client_continuity.mjs";
 import { getCachedChatSystemPrompt } from "./lib/prompt_bundle.mjs";
 import { getMemoryGraph, getRelevantMemoryGraphContext } from "./lib/memory_graph.mjs";
+import { runCognitiveMemoryDecay } from "./lib/cognitive_memory_engine.mjs";
 import { assertRuntimeSafetyConfig, getRuntimeSafetyConfig, isLoopbackHost } from "./lib/runtime_config.mjs";
 import { durableAppendJsonl, redactSecretMaterial } from "./lib/durable_write_policy.mjs";
 import { securityHeaders } from "./lib/security_headers.mjs";
@@ -166,6 +167,8 @@ function isDashboardRoute(pathname) {
     || pathname === "/api/dashboard-query"
     || pathname === "/api/operator-continuity"
     || pathname === "/api/operator-continuity/export"
+    || pathname === "/api/operator-continuity/verify"
+    || pathname === "/api/operator-continuity/revoke-export"
     || pathname === "/api/operator-continuity/audit"
     || pathname === "/api/operator-continuity/delete"
     || pathname === "/dispatch/incoming"
@@ -191,6 +194,7 @@ function isDashboardRoute(pathname) {
     || pathname === "/api/operator/council-bridge-status"
     || pathname === "/api/operator/trajectory-diagnostics"
     || pathname === "/api/operator/local-review"
+    || pathname === "/api/operator/memory-decay"
     || pathname === "/api/operator/daemon-hygiene"
     || pathname === "/api/operator/daemon-hygiene/prune"
     || pathname === "/api/operator/inbox"
@@ -243,7 +247,7 @@ function registerDashboardFallbackRoutes(app, { enabled } = {}) {
       return res.status(503).json({ ok: false, error: "Dashboard unavailable" });
     });
   }
-  for (const route of ["/api/operator-execute", "/api/operator-continuity/delete", "/api/operator/signoff", "/api/operator/veto", "/api/operator/run-simulation", "/api/operator/local-review"]) {
+  for (const route of ["/api/operator-execute", "/api/operator-continuity/delete", "/api/operator-continuity/verify", "/api/operator-continuity/revoke-export", "/api/operator/signoff", "/api/operator/veto", "/api/operator/run-simulation", "/api/operator/local-review", "/api/operator/memory-decay"]) {
     app.post(route, (req, res) => {
       if (!enabled) return res.status(404).json({ ok: false, error: "Dashboard disabled" });
       return res.status(503).json({ ok: false, error: "Dashboard unavailable" });
@@ -559,6 +563,7 @@ function makeLocalReviewReceipt({
   inputTruncated = false,
   omittedReason = "",
   outputSha256 = "",
+  elapsedMs = null,
   result = {},
   reason = "",
 } = {}) {
@@ -586,6 +591,7 @@ function makeLocalReviewReceipt({
     input_truncated: inputTruncated === true,
     omitted_reason: normalizeFreeText(omittedReason, 200),
     output_sha256: outputSha256 || "",
+    ...(typeof elapsedMs === "number" && Number.isFinite(elapsedMs) ? { elapsed_ms: Math.max(0, Math.round(elapsedMs)) } : {}),
     evidence_scope: "operator_supplied_text_only",
     file_reads_observed: false,
     edits_observed: false,
@@ -1102,7 +1108,15 @@ export async function createRuntime(opts = {}) {
   const unifiedAuditLedger = new UnifiedAuditLedger({
     ledgerPath: opts.auditLedgerPath || process.env.DIZZY_UNIFIED_AUDIT_LEDGER_PATH || "runtime/audit/unified_audit_ledger.jsonl",
   });
-  const routeIdempotencyStore = new IdempotencyGuardStore();
+  const resolvedHitlLedgerDir = opts.hitlLedgerDir || process.env.DIZZY_HITL_LEDGER_DIR || "runtime/hitl";
+  const idempotencyDbPath = opts.idempotencyDbPath
+    || process.env.DIZZY_IDEMPOTENCY_DB_PATH
+    || path.join(resolvedHitlLedgerDir, "route_idempotency.sqlite");
+  const routeIdempotencyStore = new IdempotencyGuardStore({
+    dbPath: idempotencyDbPath,
+    backend: opts.idempotencyBackend || process.env.DIZZY_IDEMPOTENCY_BACKEND || "auto",
+  });
+  cleanupHooks.push(() => routeIdempotencyStore.close());
   const auditMutateReject = (event) => {
     unifiedAuditLedger.append({
       surface: "security",
@@ -1123,7 +1137,6 @@ export async function createRuntime(opts = {}) {
     ...config,
     onReject: auditMutateReject,
   });
-  const resolvedHitlLedgerDir = opts.hitlLedgerDir || process.env.DIZZY_HITL_LEDGER_DIR || "runtime/hitl";
   const hitlApprovalGateway = new HitlApprovalGateway({
     ledgerDir: resolvedHitlLedgerDir,
     secret: opts.hitlSecret || process.env.HITL_GATEWAY_SECRET || (authToken.length >= 16 ? authToken : undefined),
@@ -1339,6 +1352,39 @@ export async function createRuntime(opts = {}) {
         createDashboardSession,
         clearDashboardSession,
         requestBoundaryAuditGuard,
+        cognitiveMemoryWikiRoot: opts.cognitiveMemoryWikiRoot || process.env.DIZZY_COGNITIVE_MEMORY_WIKI_ROOT || null,
+        exportRevocationLogPath: opts.exportRevocationLogPath || undefined,
+        onMutateGuardReject: (validation, req) => {
+          unifiedAuditLedger.append({
+            surface: "security",
+            eventType: "MUTATE_PAYLOAD_REJECTED",
+            correlationId: String(req.headers?.["x-correlation-id"] || `mutate_${String(req.path || "dashboard").replace(/[^a-z0-9_-]+/gi, "_")}`),
+            status: "rejected",
+            summary: `Rejected mutate payload on ${req.path || "/api/operator-continuity/verify"} (${validation.code}: ${(validation.rejected_fields || []).join(", ")})`,
+            metadata: {
+              route: req.path || "/api/operator-continuity/verify",
+              code: validation.code,
+              rejected_fields: validation.rejected_fields || [],
+            },
+          });
+        },
+        onContinuityExportRevoked: (result, req) => {
+          unifiedAuditLedger.append({
+            surface: "continuity",
+            eventType: "CONTINUITY_EXPORT_REVOKED",
+            correlationId: String(req.headers?.["x-correlation-id"] || `cont_revoke_${String(result.export_sha256 || "").slice(0, 12)}`),
+            trustZone: "private_self",
+            status: "revoked",
+            summary: `Continuity export digest ${String(result.export_sha256 || "").slice(0, 12)} permanently revoked (${result.reason || "operator_revoked"})`,
+            receiptSha256: result.revocation_receipt?.receipt_sha256 || null,
+            metadata: {
+              export_sha256: result.export_sha256 || "",
+              conversation_key: result.conversation_key || null,
+              already_revoked: Boolean(result.already_revoked),
+              reason: result.reason || "operator_revoked",
+            },
+          });
+        },
         operatorExecute: (req, body) => runAgentExecute(req, body, { route: "/api/operator-execute" }),
       });
       if (dashboardRoutes && typeof dashboardRoutes.close === "function") {
@@ -1475,8 +1521,81 @@ export async function createRuntime(opts = {}) {
     });
   });
 
+  function summarizeLocalSeatLatency() {
+    const bySeat = Object.create(null);
+    let recent = [];
+    try {
+      recent = unifiedAuditLedger.listRecent({ surface: "routing", limit: 200 });
+    } catch {
+      recent = [];
+    }
+    for (const entry of recent) {
+      const eventType = String(entry?.event_type || "");
+      if (
+        eventType !== "LOCAL_REVIEW_SUBMITTED"
+        && eventType !== "LOCAL_REVIEW_SKIPPED"
+        && eventType !== "LOCAL_REVIEW_FAILED"
+      ) {
+        continue;
+      }
+      const seatId = String(entry?.metadata?.seat_id || "").trim();
+      if (!seatId) continue;
+      if (!bySeat[seatId]) {
+        bySeat[seatId] = {
+          sample_count: 0,
+          submitted_count: 0,
+          timeout_or_fail_count: 0,
+          elapsed_samples_ms: [],
+          last_elapsed_ms: null,
+          max_elapsed_ms: null,
+          avg_elapsed_ms: null,
+          cold_start_risk: false,
+          last_observed_at: null,
+        };
+      }
+      const bucket = bySeat[seatId];
+      bucket.sample_count += 1;
+      if (eventType === "LOCAL_REVIEW_SUBMITTED") bucket.submitted_count += 1;
+      else bucket.timeout_or_fail_count += 1;
+      const rawMs = entry?.metadata?.elapsed_ms;
+      const ms = typeof rawMs === "number" && Number.isFinite(rawMs) && rawMs >= 0 ? rawMs : NaN;
+      if (Number.isFinite(ms)) {
+        const rounded = Math.round(ms);
+        bucket.elapsed_samples_ms.push(rounded);
+        // listRecent() returns newest-first, so capture the first valid sample as last_elapsed_ms
+        if (bucket.last_elapsed_ms === null) bucket.last_elapsed_ms = rounded;
+        bucket.max_elapsed_ms = bucket.max_elapsed_ms === null ? rounded : Math.max(bucket.max_elapsed_ms, rounded);
+      }
+      if (bucket.last_observed_at === null && entry?.timestamp) {
+        bucket.last_observed_at = entry.timestamp;
+      }
+    }
+    const out = Object.create(null);
+    for (const [seatId, b] of Object.entries(bySeat)) {
+      const sum = b.elapsed_samples_ms.reduce((acc, v) => acc + v, 0);
+      const avg = b.elapsed_samples_ms.length ? Math.round(sum / b.elapsed_samples_ms.length) : null;
+      out[seatId] = {
+        sample_count: b.sample_count,
+        submitted_count: b.submitted_count,
+        timeout_or_fail_count: b.timeout_or_fail_count,
+        last_elapsed_ms: b.last_elapsed_ms,
+        max_elapsed_ms: b.max_elapsed_ms,
+        avg_elapsed_ms: avg,
+        cold_start_risk: (b.max_elapsed_ms !== null && b.max_elapsed_ms >= 60_000) || b.timeout_or_fail_count > 0,
+        last_observed_at: b.last_observed_at,
+      };
+    }
+    return out;
+  }
+
   app.get("/api/operator/router-divisions", (req, res) => {
     const roles = getAllRoles();
+    const observedLatencyBySeat = summarizeLocalSeatLatency();
+    const reviewCombinations = getCouncilReviewSelectionOptions().map((item) => ({
+      ...item,
+      observed_latency: observedLatencyBySeat[item.seat_id] || null,
+    }));
+    res.setHeader("Cache-Control", "no-store");
     res.json({
       ok: true,
       role_count: Object.keys(roles).length,
@@ -1488,8 +1607,109 @@ export async function createRuntime(opts = {}) {
         authority: "configured_options_not_availability_proof",
       },
       executable_combinations: getCouncilSelectionOptions(),
-      review_combinations: getCouncilReviewSelectionOptions(),
+      review_combinations: reviewCombinations,
     });
+  });
+
+  app.post("/api/operator/memory-decay", operatorDashboardMutationAuthGuard, requestBoundaryAuditGuard, async (req, res, next) => {
+    let releaseIdempotency = null;
+    try {
+      res.setHeader("Cache-Control", "no-store");
+      const fieldCheck = validateMutatePayload(req.body, {
+        route: "/api/operator/memory-decay",
+        allowedFields: ["dry_run", "confirm", "idempotency_key"],
+      });
+      if (!fieldCheck.ok) {
+        auditMutateReject({
+          route: "/api/operator/memory-decay",
+          code: fieldCheck.code,
+          rejected_fields: fieldCheck.rejected_fields,
+          payload_sha256: sha256Hex(
+            fieldCheck.code === "PAYLOAD_MAX_DEPTH_EXCEEDED" && req?.rawBody
+              ? String(req.rawBody)
+              : canonicalStableJson(req.body ?? null, 12)
+          ),
+        });
+        return res.status(fieldCheck.status || 400).json({
+          ok: false,
+          code: fieldCheck.code,
+          error: fieldCheck.error,
+          rejected_fields: fieldCheck.rejected_fields || [],
+        });
+      }
+      const body = req.body && typeof req.body === "object" && !Array.isArray(req.body) ? req.body : {};
+      const dryRun = body.dry_run !== false;
+      const wikiRootPath = opts.cognitiveMemoryWikiRoot || process.env.DIZZY_COGNITIVE_MEMORY_WIKI_ROOT || null;
+
+      if (dryRun) {
+        const preview = runCognitiveMemoryDecay({ wikiRootPath, dryRun: true });
+        return res.status(200).json(preview);
+      }
+
+      if (body.confirm !== true) {
+        return res.status(400).json({
+          ok: false,
+          code: "MEMORY_DECAY_CONFIRM_REQUIRED",
+          error: "Committed cognitive memory decay requires explicit confirm: true after dry-run preview.",
+        });
+      }
+
+      const idem = prepareIdempotencyContext(req, {
+        route: "/api/operator/memory-decay",
+        fingerprintPayload: () => ({
+          dry_run: false,
+          confirm: true,
+        }),
+      });
+      if (!idem.ok) {
+        return res.status(idem.status || 400).json({ ok: false, code: idem.code, error: idem.error });
+      }
+      if (idem.present) {
+        const decision = routeIdempotencyStore.begin(idem);
+        if (decision.action === "replay") {
+          res.setHeader("Idempotency-Replayed", "true");
+          return res.status(decision.status).json({ ...decision.body, idempotent_replay: true });
+        }
+        if (decision.action === "conflict") {
+          if (decision.retryAfterSec) res.setHeader("Retry-After", String(decision.retryAfterSec));
+          return res.status(decision.status).json({ ok: false, code: decision.code, error: decision.error });
+        }
+        releaseIdempotency = decision.release;
+      }
+
+      const committed = runCognitiveMemoryDecay({ wikiRootPath, dryRun: false });
+      const correlationId = String(req.headers?.["x-correlation-id"] || `mem_decay_${Date.now()}`);
+      const auditEntry = unifiedAuditLedger.append({
+        surface: "memory_hygiene",
+        eventType: "COGNITIVE_MEMORY_DECAY_COMMITTED",
+        correlationId,
+        trustZone: "private_self",
+        status: "ok",
+        summary: `Cognitive memory decay archived ${committed.archived_count} and decayed ${committed.decayed_count} wiki entries`,
+        receiptSha256: committed.receipt?.receipt_sha256 || null,
+        metadata: {
+          wiki_exists: committed.wiki_exists,
+          archived_count: committed.archived_count,
+          decayed_count: committed.decayed_count,
+        },
+      });
+      const responseBody = {
+        ...committed,
+        correlation_id: correlationId,
+        audit_entry_hash: auditEntry.entry_hash,
+      };
+      if (releaseIdempotency) {
+        releaseIdempotency({ shouldCache: true, status: 200, body: responseBody });
+        releaseIdempotency = null;
+      }
+      return res.status(200).json(responseBody);
+    } catch (error) {
+      if (releaseIdempotency) {
+        releaseIdempotency({ shouldCache: false });
+        releaseIdempotency = null;
+      }
+      return next(error);
+    }
   });
 
   app.post("/api/operator/local-review", operatorDashboardMutationAuthGuard, requestBoundaryAuditGuard, async (req, res, next) => {
@@ -1645,24 +1865,43 @@ export async function createRuntime(opts = {}) {
         },
       };
 
+      const seatBudget = selection.review_budget || {};
+      const defaultTimeoutMs = Number(seatBudget.timeout_ms) || 180_000;
+      const defaultMaxTokens = Number(seatBudget.max_tokens) || 900;
+      const defaultMaxFindings = Number(seatBudget.max_findings) || 3;
+      const seatMaxDiffChars = Number(seatBudget.max_diff_chars) || reviewedText.length;
+      const envMaxDiffChars = Number(process.env.DIZZY_LOCAL_REVIEW_MAX_DIFF_CHARS || 0);
+      const effectiveMaxDiffChars = Math.min(
+        reviewedText.length,
+        Math.max(500, envMaxDiffChars > 0 ? envMaxDiffChars : seatMaxDiffChars)
+      );
+      const inputTruncated = effectiveMaxDiffChars < reviewedText.length;
+
+      const reviewStartedAtMs = Date.now();
       const review = await localReviewExecutor({
         plan,
         reviewer,
         diffText: reviewedText,
         allowCloud: false,
         trustZone: "private_self",
-        timeoutMs: Math.max(10000, Number(process.env.DIZZY_LOCAL_REVIEW_TIMEOUT_MS || 180000) || 180000),
-        maxTokens: Math.max(200, Number(process.env.DIZZY_LOCAL_REVIEW_MAX_TOKENS || 900) || 900),
+        timeoutMs: Math.max(10000, Number(process.env.DIZZY_LOCAL_REVIEW_TIMEOUT_MS || defaultTimeoutMs) || defaultTimeoutMs),
+        maxTokens: Math.max(200, Number(process.env.DIZZY_LOCAL_REVIEW_MAX_TOKENS || defaultMaxTokens) || defaultMaxTokens),
         temperature: 0.1,
         reviewProfile: "local_fast",
-        maxFindings: 4,
-        maxDiffChars: reviewedText.length,
+        maxFindings: defaultMaxFindings,
+        maxDiffChars: effectiveMaxDiffChars,
       });
+      const reviewElapsedMs = Math.max(0, Date.now() - reviewStartedAtMs);
 
       const outputSha256 = sha256Hex(JSON.stringify(review || {}));
       const reviewExecuted = review?.status === "submitted";
-      const reviewedChars = reviewExecuted ? reviewedText.length : 0;
-      const omittedChars = reviewExecuted ? 0 : reviewedText.length;
+      const reviewedChars = reviewExecuted ? effectiveMaxDiffChars : 0;
+      const omittedChars = reviewExecuted
+        ? Math.max(0, reviewedText.length - effectiveMaxDiffChars)
+        : reviewedText.length;
+      const omittedReason = reviewExecuted
+        ? (inputTruncated ? "seat_latency_tier_diff_clamp" : "none")
+        : (review?.status === "skipped" ? "not_reviewed_backend_skipped" : "not_reviewed_backend_failed");
       const receipt = makeLocalReviewReceipt({
         status: review?.status || "unknown",
         selection,
@@ -1673,9 +1912,10 @@ export async function createRuntime(opts = {}) {
         redactedChars: reviewedText.length,
         reviewedChars,
         omittedChars,
-        inputTruncated: false,
-        omittedReason: reviewExecuted ? "none" : (review?.status === "skipped" ? "not_reviewed_backend_skipped" : "not_reviewed_backend_failed"),
+        inputTruncated: reviewExecuted ? inputTruncated : false,
+        omittedReason,
         outputSha256,
+        elapsedMs: reviewElapsedMs,
         result: review,
       });
       const reviewEventType = review?.status === "submitted"
@@ -1696,9 +1936,13 @@ export async function createRuntime(opts = {}) {
           seat_id: selection.seat_id,
           model_id: selection.model_id,
           harness_id: selection.harness_id,
+          latency_tier: selection.latency_tier || "unknown",
           authority: LOCAL_REVIEW_AUTHORITY,
           input_sha256: inputSha256,
           reviewed_chars: reviewedChars,
+          omitted_chars: omittedChars,
+          elapsed_ms: reviewElapsedMs,
+          parse_retry_attempted: Boolean(review?.parse_retry_attempted),
           findings_count: findingsCount,
         },
       });

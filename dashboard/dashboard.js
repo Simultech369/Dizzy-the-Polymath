@@ -99,6 +99,64 @@ async function loadData() {
       </li>
     `).join("");
 
+    const lifecycleBox = document.getElementById("memory-lifecycle-summary");
+    if (lifecycleBox) {
+      const cm = data.cognitive_memory;
+      if (!cm) {
+        lifecycleBox.innerHTML = `
+          <div class="summary-title">Cognitive Memory Lifecycle &amp; Expiry Telemetry</div>
+          <div class="summary-lines"><div>Telemetry field not reported by local API.</div></div>
+        `;
+      } else {
+        const zones = ["private_self", "trusted_collaborator", "paid_public", "outside_contact"];
+        const zoneRows = zones.map((zone) => {
+          const z = cm.by_zone?.[zone] || {};
+          const ttlLabel = z.ttl_ceiling_days === null || z.ttl_ceiling_days === undefined ? "none" : `${z.ttl_ceiling_days}d`;
+          return `
+            <tr>
+              <td><span class="file-path">${escapeHtml(zone)}</span></td>
+              <td data-numeric class="numeric-col">${Number(z.active || 0)}</td>
+              <td data-numeric class="numeric-col">${Number(z.expiring_soon || 0)}</td>
+              <td data-numeric class="numeric-col">${Number(z.expired || 0)}</td>
+              <td data-numeric class="numeric-col">${Number(z.archived || 0)}</td>
+              <td data-numeric class="numeric-col">${escapeHtml(ttlLabel)}</td>
+            </tr>
+          `;
+        }).join("");
+        const statusText = cm.wiki_exists
+          ? `Observed ${cm.total_entries} compiled wiki entries (${cm.active_count} active, ${cm.expiring_soon_count} expiring soon, ${cm.expired_count} overdue expired, ${cm.archived_count} archived, ${cm.tainted_count} tainted).`
+          : "No compiled cognitive wiki entries yet (memory/wiki/entries not initialized). Zone TTL ceilings are enforced on capture.";
+        const decayControls = cm.wiki_exists
+          ? `
+            <div style="margin-top: 0.75rem; display: flex; flex-wrap: wrap; gap: 0.5rem; align-items: center;">
+              <button type="button" class="btn" data-memory-decay-preview="1">Preview Memory Decay</button>
+              <span class="memory-decay-result" style="color: var(--text-muted); font-size: 0.82rem;">Dry-run preview before archiving expired entries.</span>
+            </div>
+          `
+          : "";
+        lifecycleBox.innerHTML = `
+          <div class="summary-title">Cognitive Memory Lifecycle &amp; Expiry Telemetry</div>
+          <div class="summary-lines">
+            <div>${escapeHtml(statusText)}</div>
+          </div>
+          <table class="results-table" style="margin-top: 0.75rem;">
+            <thead>
+              <tr>
+                <th>Trust Zone</th>
+                <th data-numeric class="numeric-col">Active</th>
+                <th data-numeric class="numeric-col">Expiring (&lt;=3d)</th>
+                <th data-numeric class="numeric-col">Overdue</th>
+                <th data-numeric class="numeric-col">Archived</th>
+                <th data-numeric class="numeric-col">TTL Ceiling</th>
+              </tr>
+            </thead>
+            <tbody>${zoneRows}</tbody>
+          </table>
+          ${decayControls}
+        `;
+      }
+    }
+
     const memoryList = document.getElementById("memory-docs-list");
     if (!data.docs?.length) {
       memoryList.innerHTML = '<div style="color: var(--text-muted); text-align: center; padding: 2rem;">No indexed memory items found.</div>';
@@ -148,6 +206,13 @@ async function loadData() {
         <span class="badge badge-rose">offline</span>
       </li>
     `;
+    const lifecycleBox = document.getElementById("memory-lifecycle-summary");
+    if (lifecycleBox) {
+      lifecycleBox.innerHTML = `
+        <div class="summary-title">Cognitive Memory Lifecycle &amp; Expiry Telemetry</div>
+        <div class="summary-lines"><div>Cognitive memory telemetry unavailable while local API is offline.</div></div>
+      `;
+    }
     document.getElementById("memory-docs-list").innerHTML = `
       <div style="color: var(--text-muted); text-align: center; padding: 2rem;">
         Local dashboard data is unavailable. ${escapeHtml(formatFetchError(error))}
@@ -425,6 +490,26 @@ function renderExportTrace(result, raw = result) {
       : (result.export_sha256
         ? "Staging snapshot exported with SHA-256 digest (verify digest separately before external trust)."
         : "Staging snapshot exported for local inspection (unverified JSON).");
+  const actionButtons = [];
+  if (!isVerified && !isFailed && result.export_sha256) {
+    actionButtons.push('<button type="button" class="btn" data-continuity-verify="1">Verify Export Digest</button>');
+  }
+  if (result.export_sha256 && workflowState !== "revoked") {
+    actionButtons.push('<button type="button" class="btn btn-danger" data-continuity-revoke-export="1">Revoke Export Digest</button>');
+  }
+  const verifyButtonHtml = actionButtons.length
+    ? `<div style="margin-top: 0.75rem; display: flex; flex-wrap: wrap; gap: 0.5rem;">${actionButtons.join("")}</div>`
+    : "";
+  const extraFacts = [];
+  if (result.verification_receipt?.receipt_sha256) {
+    extraFacts.push({ label: "Verify receipt", value: `${String(result.verification_receipt.receipt_sha256).slice(0, 16)}...` });
+  }
+  if (result.revocation_receipt?.receipt_sha256) {
+    extraFacts.push({ label: "Revoke receipt", value: `${String(result.revocation_receipt.receipt_sha256).slice(0, 16)}...` });
+  }
+  if (isFailed && (result.error || result.message)) {
+    extraFacts.push({ label: "Reason", value: String(result.error || result.message) });
+  }
   setPanel("console-trace", `
     ${summaryCard({
       title,
@@ -440,8 +525,10 @@ function renderExportTrace(result, raw = result) {
         { label: "History rows", value: String(result.counts?.history_rows ?? 0) },
         { label: "Conversation rows", value: String(result.counts?.conversation_rows ?? 0) },
         { label: "Format", value: result.format || "json" },
+        ...extraFacts,
       ],
     })}
+    ${verifyButtonHtml}
     ${renderConversationRows(result.conversation || [])}
     ${rawDetails("Raw export JSON", raw)}
   `, { focus: true });
@@ -684,11 +771,14 @@ async function auditContinuityRecord(key, button) {
   }
 }
 
+let lastExportedContinuitySnapshot = null;
+
 async function exportContinuityRecord(key, button) {
   setButtonBusy(button, "Exporting...");
   setTrace({ status: "exporting", conversation_key: key });
   try {
     const result = await fetchJson(`/api/operator-continuity/export?conversation_key=${encodeURIComponent(key)}`);
+    lastExportedContinuitySnapshot = result;
     renderExportTrace(result);
     flashButtonDone(button, "Exported");
   } catch (error) {
@@ -699,6 +789,147 @@ async function exportContinuityRecord(key, button) {
       lines: [error.message],
       facts: [{ label: "Record", value: key }],
     })}${rawDetails("Raw error", { status: "export_failed", conversation_key: key, error: error.message }, true)}`, { focus: true });
+  }
+}
+
+async function verifyContinuityExportSnapshot(button) {
+  if (!lastExportedContinuitySnapshot || button?.disabled) return;
+  const targetSnapshot = lastExportedContinuitySnapshot;
+  setButtonBusy(button, "Verifying...");
+  try {
+    const verifiedResult = await fetchJson("/api/operator-continuity/verify", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ snapshot: targetSnapshot }),
+    });
+    if (lastExportedContinuitySnapshot !== targetSnapshot) return;
+    const merged = {
+      ...targetSnapshot,
+      ...verifiedResult,
+    };
+    lastExportedContinuitySnapshot = merged;
+    renderExportTrace(merged, merged);
+    announceOperatorStatus("Continuity export SHA-256 digest verified.");
+  } catch (error) {
+    if (lastExportedContinuitySnapshot !== targetSnapshot) return;
+    if (error.body && (error.body.workflow_state === "verification_failed" || error.body.workflow_state === "revoked")) {
+      const merged = {
+        ...targetSnapshot,
+        ...error.body,
+        verified: false,
+        checksum_verified: false,
+      };
+      lastExportedContinuitySnapshot = merged;
+      renderExportTrace(merged, error.body);
+      announceOperatorStatus(`Export verification failed: ${error.body.error || error.message}`);
+      return;
+    }
+    resetButton(button);
+    announceOperatorStatus(`Export verification error: ${formatFetchError(error)}`);
+  }
+}
+
+async function revokeContinuityExportSnapshot(button) {
+  if (!lastExportedContinuitySnapshot?.export_sha256 || button?.disabled) return;
+  const targetSnapshot = lastExportedContinuitySnapshot;
+  const targetDigest = targetSnapshot.export_sha256;
+  if (!window.confirm(`Permanently revoke export digest ${String(targetDigest).slice(0, 16)}...? Older copies of this snapshot will fail future verification.`)) {
+    return;
+  }
+  setButtonBusy(button, "Revoking...");
+  try {
+    const revoked = await fetchJson("/api/operator-continuity/revoke-export", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        export_sha256: targetDigest,
+        conversation_key: targetSnapshot.conversation_key || "",
+        reason: "operator_dashboard_revoked",
+        confirm: true,
+      }),
+    });
+    if (lastExportedContinuitySnapshot?.export_sha256 !== targetDigest) return;
+    const merged = {
+      ...lastExportedContinuitySnapshot,
+      ...revoked,
+      ok: false,
+      verified: false,
+      checksum_verified: false,
+      workflow_state: "revoked",
+      error: "EXPORT_REVOKED",
+    };
+    lastExportedContinuitySnapshot = merged;
+    renderExportTrace(merged, revoked);
+    announceOperatorStatus("Continuity export digest permanently revoked.");
+  } catch (error) {
+    if (lastExportedContinuitySnapshot?.export_sha256 !== targetDigest) return;
+    resetButton(button);
+    announceOperatorStatus(`Export revocation failed: ${formatFetchError(error)}`);
+  }
+}
+
+async function previewCognitiveMemoryDecay(button) {
+  if (button?.disabled) return;
+  const box = document.getElementById("memory-lifecycle-summary");
+  const resultSpan = box ? box.querySelector(".memory-decay-result") : null;
+  setButtonBusy(button, "Previewing...");
+  try {
+    const preview = await fetchJson("/api/operator/memory-decay", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ dry_run: true }),
+    });
+    resetButton(button);
+    const total = Number(preview.total_candidates || 0);
+    if (resultSpan) {
+      if (total === 0) {
+        resultSpan.innerHTML = "Preview: 0 entries overdue or due for confidence decay.";
+      } else {
+        const msg = `Preview: ${preview.would_archive_expired_count} expired to archive, ${preview.would_archive_confidence_count} low-confidence to archive, ${preview.would_decay_count} to decay.`;
+        resultSpan.innerHTML = `${escapeHtml(msg)} <button type="button" class="btn btn-danger" data-memory-decay-commit="1" style="margin-left: 0.5rem;">Confirm &amp; Archive Expired</button>`;
+      }
+    }
+    announceOperatorStatus(`Memory decay preview ready (${total} candidate entries).`);
+  } catch (error) {
+    resetButton(button);
+    if (resultSpan) resultSpan.textContent = `Preview failed: ${formatFetchError(error)}`;
+    announceOperatorStatus(`Memory decay preview failed: ${formatFetchError(error)}`);
+  }
+}
+
+async function commitCognitiveMemoryDecay(button) {
+  if (button?.disabled) return;
+  if (!window.confirm("Archive expired entries and persist cognitive memory decay?")) return;
+  const box = document.getElementById("memory-lifecycle-summary");
+  const resultSpan = box ? box.querySelector(".memory-decay-result") : null;
+  setButtonBusy(button, "Archiving...");
+  const pendingKey = "memory_decay:commit";
+  const idempotencyKey = acquirePendingIdempotencyKey(
+    pendingKey,
+    '{"dry_run":false,"confirm":true}',
+    "mem_decay",
+    "commit"
+  );
+  try {
+    const committed = await fetchJson("/api/operator/memory-decay", {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        "Idempotency-Key": idempotencyKey,
+      },
+      body: JSON.stringify({ dry_run: false, confirm: true }),
+    });
+    settlePendingIdempotencyKey(pendingKey, { clear: true });
+    const receiptShort = committed.receipt?.receipt_sha256
+      ? ` (receipt ${String(committed.receipt.receipt_sha256).slice(0, 12)}...)`
+      : "";
+    announceOperatorStatus(`Memory decay committed: ${committed.archived_count} archived, ${committed.decayed_count} decayed${receiptShort}.`);
+    await loadData();
+  } catch (error) {
+    settlePendingIdempotencyKey(pendingKey, { clear: !shouldKeepIdempotencyKeyOnError(error) });
+    resetButton(button);
+    if (resultSpan) resultSpan.textContent = `Commit failed: ${formatFetchError(error)}`;
+    announceOperatorStatus(`Memory decay commit failed: ${formatFetchError(error)}`);
   }
 }
 
@@ -866,18 +1097,62 @@ function updateSvgLine(lineId, leftStatus, rightStatus) {
   }
 }
 
+let localReviewSeatCatalog = new Map();
+
+function updateLocalReviewBudgetHint() {
+  const hint = document.getElementById("local-review-budget-hint");
+  const select = document.getElementById("local-review-seat-select");
+  const textEl = document.getElementById("local-review-text");
+  if (!hint || !select) return;
+  const seatId = select.value;
+  if (!seatId || !localReviewSeatCatalog.has(seatId)) {
+    hint.textContent = "Select a review seat to inspect latency tier and diff budget.";
+    hint.style.color = "var(--text-muted)";
+    return;
+  }
+  const seat = localReviewSeatCatalog.get(seatId);
+  const budget = seat.review_budget || {};
+  const tier = seat.latency_tier || budget.latency_tier || "unknown";
+  const maxChars = Number(budget.max_diff_chars || 0);
+  const timeoutSec = Math.round(Number(budget.timeout_ms || 180000) / 1000);
+  const obs = seat.observed_latency;
+  const obsText = obs && obs.sample_count > 0
+    ? `Observed: ${obs.last_elapsed_ms !== null ? `${(obs.last_elapsed_ms / 1000).toFixed(1)}s last` : "no timing"}, ${obs.max_elapsed_ms !== null ? `${(obs.max_elapsed_ms / 1000).toFixed(1)}s max` : "n/a"} (${obs.sample_count} run(s), ${obs.timeout_or_fail_count} timeout/fail).`
+    : "Observed: no local timing samples recorded yet.";
+  const inputLen = textEl ? textEl.value.length : 0;
+  const warnings = [];
+  if (maxChars > 0 && inputLen > maxChars) {
+    warnings.push(`Input (${inputLen} chars) exceeds ${seatId} diff budget (${maxChars} chars) and will be clamped with a receipt.`);
+  }
+  if (tier === "slow_cpu_7b" || tier === "very_slow_cpu_reasoning" || obs?.cold_start_risk) {
+    warnings.push(`Cold CPU warning: ${seatId} (${tier}, ${timeoutSec}s ceiling) may take >60s on first load; prefer lfm3_local for quick iterations.`);
+  }
+  hint.textContent = `Tier: ${tier} | Budget: ${maxChars || "default"} chars, ${timeoutSec}s timeout | ${obsText}${warnings.length ? ` Warning: ${warnings.join(" ")}` : ""}`;
+  hint.style.color = warnings.length ? "var(--amber)" : "var(--text-muted)";
+}
+
 async function loadLocalReviewSeatOptions() {
   const select = document.getElementById("local-review-seat-select");
   if (!select) return;
+  const previousSeat = select.value;
   try {
     const data = await fetchJson("/api/operator/router-divisions");
     const options = Array.isArray(data.review_combinations) ? data.review_combinations : [];
     const enabled = options.filter((option) => option && option.enabled !== false);
+    localReviewSeatCatalog = new Map();
+    for (const option of enabled) {
+      localReviewSeatCatalog.set(option.seat_id, option);
+    }
     select.innerHTML = '<option value="">Select a local review seat</option>' + enabled.map((option) => {
-      const label = `${option.label || option.seat_id} - ${option.model_id || "model unknown"}`;
+      const tier = option.latency_tier ? ` [${option.latency_tier}]` : "";
+      const label = `${option.label || option.seat_id} - ${option.model_id || "model unknown"}${tier}`;
       return `<option value="${escapeHtml(option.seat_id)}" data-model="${escapeHtml(option.model_id || "")}">${escapeHtml(label)}</option>`;
     }).join("");
+    if (previousSeat && localReviewSeatCatalog.has(previousSeat)) {
+      select.value = previousSeat;
+    }
     select.disabled = false;
+    updateLocalReviewBudgetHint();
   } catch (error) {
     select.disabled = true;
     select.innerHTML = '<option value="">Review seats unavailable</option>';
@@ -919,6 +1194,9 @@ function renderLocalReviewReceipt(receipt = {}) {
     ["Harness", receipt.harness_id || "dizzy_json_review"],
     ["Input hash", receipt.input_sha256 || "not recorded"],
     ["Output hash", receipt.output_sha256 || "not recorded"],
+    ...(typeof receipt.elapsed_ms === "number" && Number.isFinite(receipt.elapsed_ms)
+      ? [["Elapsed", `${(receipt.elapsed_ms / 1000).toFixed(1)}s (${Math.round(receipt.elapsed_ms)}ms)`]]
+      : []),
     ["File reads", receipt.file_reads_observed ? "observed" : "not observed"],
     ["Edits", receipt.edits_observed ? "observed" : "not observed"],
     ["Tests", receipt.tests_observed ? "observed" : "not observed"],
@@ -1022,6 +1300,9 @@ async function runLocalReview() {
         button.removeAttribute("aria-busy");
       }
     }
+    if (typeof loadLocalReviewSeatOptions === "function") {
+      void loadLocalReviewSeatOptions();
+    }
   } catch (error) {
     if (slowTimer !== null && typeof clearTimeout === "function") clearTimeout(slowTimer);
     settlePendingIdempotencyKey(reviewSlot, { clear: !shouldKeepIdempotencyKeyOnError(error) });
@@ -1039,6 +1320,9 @@ async function runLocalReview() {
     if (receiptElem && failureReceipt && typeof failureReceipt === "object") {
       receiptElem.style.display = "block";
       receiptElem.innerHTML = renderLocalReviewReceipt(failureReceipt);
+    }
+    if (typeof loadLocalReviewSeatOptions === "function") {
+      void loadLocalReviewSeatOptions();
     }
   }
 }
@@ -1074,6 +1358,23 @@ const localReviewCharCount = document.getElementById("local-review-char-count");
 if (localReviewText && localReviewCharCount) {
   localReviewText.addEventListener("input", () => {
     localReviewCharCount.textContent = `${localReviewText.value.length} / 64000 characters`;
+    updateLocalReviewBudgetHint();
+  });
+}
+const localReviewSeatSelect = document.getElementById("local-review-seat-select");
+if (localReviewSeatSelect) {
+  localReviewSeatSelect.addEventListener("change", updateLocalReviewBudgetHint);
+}
+const memoryLifecycleBox = document.getElementById("memory-lifecycle-summary");
+if (memoryLifecycleBox) {
+  memoryLifecycleBox.addEventListener("click", (event) => {
+    const previewBtn = event.target.closest("[data-memory-decay-preview]");
+    if (previewBtn) {
+      previewCognitiveMemoryDecay(previewBtn);
+      return;
+    }
+    const commitBtn = event.target.closest("[data-memory-decay-commit]");
+    if (commitBtn) commitCognitiveMemoryDecay(commitBtn);
   });
 }
 const localReviewButton = document.getElementById("btn-run-local-review");
@@ -1092,6 +1393,18 @@ document.getElementById("console-records-body").addEventListener("click", (event
   const deleteButton = event.target.closest("[data-continuity-delete]");
   if (deleteButton) deleteContinuityRecord(deleteButton.dataset.continuityDelete, deleteButton);
 });
+const consoleTracePanel = document.getElementById("console-trace");
+if (consoleTracePanel) {
+  consoleTracePanel.addEventListener("click", (event) => {
+    const verifyButton = event.target.closest("[data-continuity-verify]");
+    if (verifyButton) {
+      verifyContinuityExportSnapshot(verifyButton);
+      return;
+    }
+    const revokeExportButton = event.target.closest("[data-continuity-revoke-export]");
+    if (revokeExportButton) revokeContinuityExportSnapshot(revokeExportButton);
+  });
+}
 
 document.getElementById("btn-operator-signoff").addEventListener("click", async () => {
   const btn = document.getElementById("btn-operator-signoff");
@@ -1265,6 +1578,7 @@ function resetDashboardConversationKey() {
 }
 
 function clearBrowserSessionState() {
+  lastExportedContinuitySnapshot = null;
   try {
     sessionStorage.removeItem(CHAT_HISTORY_KEY);
   } catch {}

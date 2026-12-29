@@ -1203,6 +1203,12 @@
         <div class="warning-banner">
           Memory Index is a reported local index view. It does not mean private memory was used in the current chat unless the capability receipt says so.
         </div>
+        <div id="memory-lifecycle-summary" class="summary-card" style="margin-bottom: 1rem;">
+          <div class="summary-title">Cognitive Memory Lifecycle &amp; Expiry Telemetry</div>
+          <div class="summary-lines">
+            <div>Awaiting telemetry from local cognitive memory wiki.</div>
+          </div>
+        </div>
         <div class="card-list" id="memory-docs-list">
           <!-- Rendered dynamically -->
         </div>
@@ -1352,6 +1358,7 @@
                 <label class="metric-label" for="local-review-text">Supplied evidence</label>
                 <textarea id="local-review-text" class="console-textarea" maxlength="64000" placeholder="Paste a small diff, code excerpt, or handoff excerpt for advisory review."></textarea>
                 <span id="local-review-char-count" style="color: var(--text-muted); font-size: 0.78rem;">0 / 64000 characters</span>
+                <div id="local-review-budget-hint" style="color: var(--text-muted); font-size: 0.78rem; margin-top: 0.25rem;" aria-live="polite">Select a review seat to inspect latency tier and diff budget.</div>
               </div>
               <button class="btn" id="btn-run-local-review" type="button">Run Advisory Review</button>
               <div id="local-review-status" style="color: var(--text-muted); font-size: 0.85rem;">No review run yet.</div>

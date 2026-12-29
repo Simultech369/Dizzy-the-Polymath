@@ -588,8 +588,8 @@ testRetrievedContextEscaping();
 function testLocalSkillRegistry() {
   const registry = discoverLocalSkills();
   assert.equal(registry.issues.length, 0, registry.issues.join("; "));
-  assert.equal(registry.skills.length, 28);
-  assert.equal(registry.skills.filter((skill) => skill.status === "active").length, 18);
+  assert.equal(registry.skills.length, 29);
+  assert.equal(registry.skills.filter((skill) => skill.status === "active").length, 19);
   assert.equal(registry.skills.filter((skill) => skill.status === "restricted").length, 1);
   assert.equal(registry.skills.filter((skill) => skill.status === "standby").length, 9);
   const intakeSkill = registry.skills.find((skill) => skill.name === "skill-intake-review");
@@ -4207,16 +4207,20 @@ async function testDashboardOperatorConsoleApis() {
   const oldHistoryPath = process.env.DIZZY_EXECUTION_HISTORY_PATH;
   const oldConversationDir = process.env.DIZZY_CONVERSATION_DIR;
   const oldDeletionLog = process.env.DIZZY_CLIENT_CONTINUITY_DELETION_LOG;
+  const oldConsensusStatePath = process.env.DIZZY_CONSENSUS_STATE_PATH;
   const historyPath = path.resolve(process.cwd(), "runtime", "test-dashboard-console-history.jsonl");
   const conversationDir = path.resolve(process.cwd(), "runtime", "test-dashboard-console-conversations");
   const deletionLog = path.resolve(process.cwd(), "runtime", "test-dashboard-console-deletions.jsonl");
+  const consensusStatePath = path.resolve(process.cwd(), "runtime", "test-dashboard-console-consensus.json");
   delete process.env.DIZZY_CHAT_BACKEND;
   process.env.DIZZY_EXECUTION_HISTORY_PATH = historyPath;
   process.env.DIZZY_CONVERSATION_DIR = conversationDir;
   process.env.DIZZY_CLIENT_CONTINUITY_DELETION_LOG = deletionLog;
+  process.env.DIZZY_CONSENSUS_STATE_PATH = consensusStatePath;
   fs.rmSync(historyPath, { force: true });
   fs.rmSync(conversationDir, { recursive: true, force: true });
   fs.rmSync(deletionLog, { force: true });
+  fs.rmSync(consensusStatePath, { force: true });
 
   const started = await startServer({
     port: 0,
@@ -4349,6 +4353,7 @@ async function testDashboardOperatorConsoleApis() {
     fs.rmSync(historyPath, { force: true });
     fs.rmSync(conversationDir, { recursive: true, force: true });
     fs.rmSync(deletionLog, { force: true });
+    fs.rmSync(consensusStatePath, { force: true });
     if (oldBackend === undefined) delete process.env.DIZZY_CHAT_BACKEND;
     else process.env.DIZZY_CHAT_BACKEND = oldBackend;
     if (oldHistoryPath === undefined) delete process.env.DIZZY_EXECUTION_HISTORY_PATH;
@@ -4357,6 +4362,8 @@ async function testDashboardOperatorConsoleApis() {
     else process.env.DIZZY_CONVERSATION_DIR = oldConversationDir;
     if (oldDeletionLog === undefined) delete process.env.DIZZY_CLIENT_CONTINUITY_DELETION_LOG;
     else process.env.DIZZY_CLIENT_CONTINUITY_DELETION_LOG = oldDeletionLog;
+    if (oldConsensusStatePath === undefined) delete process.env.DIZZY_CONSENSUS_STATE_PATH;
+    else process.env.DIZZY_CONSENSUS_STATE_PATH = oldConsensusStatePath;
   }
 }
 

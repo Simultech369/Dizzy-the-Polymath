@@ -1,6 +1,6 @@
 {
   "version": 1,
-  "reviewed_at": "2026-12-26",
+  "reviewed_at": "2026-12-29",
   "default_max_selected": 3,
   "default_max_bytes": 6000,
   "skills": {
@@ -99,6 +99,10 @@
     "local-model-integrity": {
       "status": "active",
       "trigger_terms": ["ollama pin", "model pin", "weight integrity", "gguf", "safetensors", "digest mismatch", "layer_digest_unverified", "local model pin"]
+    },
+    "boundary-hardening-audit": {
+      "status": "active",
+      "trigger_terms": ["boundary hardening", "mutate guard", "idempotency", "mass assignment", "memory expiry", "poison scan", "state machine", "fail closed"]
     },
     "security-review-stack": {
       "status": "active",

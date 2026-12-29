@@ -98,7 +98,84 @@ console.log("=== Loop 1: Mutate Guard & Route Idempotency Verification Suite ===
   assert.equal(validateMutatePayload({ Trust_Zone: "super_root" }, { route: "/t", allowTrustZone: true }).code, "PRIVILEGED_FIELD_REJECTED");
   assert.equal(validateMutatePayload({ trust_zone: "private_self" }, { route: "/t", allowTrustZone: true }).ok, true);
 
-  console.log("  [PASS] 1. Unit invariants: canonical JSON, deep-stack safety, lock ownership, non-cloneable fail-soft, trust_zone strictness.");
+  // Item 4: Restart-durable SQLite & JSONL persistence for IdempotencyGuardStore
+  const persistTmp = fs.mkdtempSync(path.join(os.tmpdir(), "dizzy-idem-persist-"));
+  try {
+    for (const backend of ["sqlite", "jsonl"]) {
+      let clock = 5_000_000;
+      const dbFile = path.join(persistTmp, `idem_${backend}.${backend === "sqlite" ? "sqlite" : "jsonl"}`);
+      const s1 = new IdempotencyGuardStore({ dbPath: dbFile, backend, ttlMs: 10_000, now: () => clock });
+      assert.equal(s1.backend, backend);
+      const d1 = s1.begin({ cacheKey: "idem:restart_key_1", fingerprint: "fp_abc" });
+      assert.equal(d1.action, "proceed");
+      d1.release({ shouldCache: true, status: 200, body: { ok: true, checkpoint_id: "chk_durable_1" } });
+      s1.close();
+
+      // Reopen fresh store instance (cold restart simulation)
+      const s2 = new IdempotencyGuardStore({ dbPath: dbFile, backend, ttlMs: 10_000, now: () => clock });
+      const d2 = s2.begin({ cacheKey: "idem:restart_key_1", fingerprint: "fp_abc" });
+      assert.equal(d2.action, "replay", `${backend} store must replay across cold restart`);
+      assert.equal(d2.body.checkpoint_id, "chk_durable_1");
+      const conflict2 = s2.begin({ cacheKey: "idem:restart_key_1", fingerprint: "fp_different" });
+      assert.equal(conflict2.action, "conflict");
+      assert.equal(conflict2.code, "IDEMPOTENCY_KEY_CONFLICT");
+
+      // After TTL expiry, key is purged cleanly
+      clock += 11_000;
+      const d3 = s2.begin({ cacheKey: "idem:restart_key_1", fingerprint: "fp_different" });
+      assert.equal(d3.action, "proceed");
+      d3.release({ shouldCache: false });
+
+      // Oversized 2xx body (> maxBodyBytes) must persist sentinel & fail closed (409) after restart instead of re-executing
+      const dBig = s2.begin({ cacheKey: "idem:oversized_key", fingerprint: "fp_big" });
+      assert.equal(dBig.action, "proceed");
+      dBig.release({ shouldCache: true, status: 200, body: { ok: true, big: "x".repeat(70_000) } });
+      s2.close();
+
+      // Calling begin() on a closed persistent store fails closed with 503 IDEMPOTENCY_STORE_CLOSED
+      const closedCheck = s2.begin({ cacheKey: "idem:after_close", fingerprint: "fp_closed" });
+      assert.equal(closedCheck.action, "conflict");
+      assert.equal(closedCheck.status, 503);
+      assert.equal(closedCheck.code, "IDEMPOTENCY_STORE_CLOSED");
+
+      const s3 = new IdempotencyGuardStore({ dbPath: dbFile, backend, ttlMs: 10_000, now: () => clock });
+      const bigReplay = s3.begin({ cacheKey: "idem:oversized_key", fingerprint: "fp_big" });
+      assert.equal(bigReplay.action, "conflict", `${backend} oversized committed body must fail closed on replay across restart`);
+      assert.equal(bigReplay.status, 409);
+      assert.equal(bigReplay.code, "IDEMPOTENCY_KEY_CONFLICT");
+
+      // Stale lock release must NOT overwrite an active successor request's slot
+      let raceClock = clock;
+      const raceStore = new IdempotencyGuardStore({ backend: "memory", inFlightTimeoutMs: 5_000, now: () => raceClock });
+      const reqA = raceStore.begin({ cacheKey: "idem:race_slot", fingerprint: "fp_race" });
+      assert.equal(reqA.action, "proceed");
+      raceClock += 6_000;
+      const reqB = raceStore.begin({ cacheKey: "idem:race_slot", fingerprint: "fp_race" });
+      assert.equal(reqB.action, "proceed");
+      reqA.release({ shouldCache: true, status: 200, body: { ok: true, winner: "stale_A" } });
+      assert.equal(raceStore.completed.has("idem:race_slot"), false, "Stale lock release must not commit while successor owns inFlight");
+      reqB.release({ shouldCache: true, status: 200, body: { ok: true, winner: "fresh_B" } });
+      assert.equal(raceStore.begin({ cacheKey: "idem:race_slot", fingerprint: "fp_race" }).body.winner, "fresh_B");
+      s3.close();
+    }
+
+    // JSONL corrupt row (missing finite expires_at_ms or non-object body) fails closed with 409
+    const corruptClock = 1_700_000_000_000;
+    const corruptJsonl = path.join(persistTmp, "corrupt_idem.jsonl");
+    fs.writeFileSync(
+      corruptJsonl,
+      `${JSON.stringify({ cache_key: "idem:corrupt_exp", fingerprint: "fp1", status: 200, body: { ok: true } })}\n${JSON.stringify({ cache_key: "idem:corrupt_body", fingerprint: "fp2", status: 200, body: "not-an-object", expires_at_ms: corruptClock + 60_000 })}\n`,
+      "utf8"
+    );
+    const corruptStore = new IdempotencyGuardStore({ dbPath: corruptJsonl, backend: "jsonl", ttlMs: 10_000, now: () => corruptClock });
+    assert.equal(corruptStore.begin({ cacheKey: "idem:corrupt_exp", fingerprint: "fp1" }).code, "IDEMPOTENCY_KEY_CONFLICT");
+    assert.equal(corruptStore.begin({ cacheKey: "idem:corrupt_body", fingerprint: "fp2" }).code, "IDEMPOTENCY_KEY_CONFLICT");
+    corruptStore.close();
+  } finally {
+    fs.rmSync(persistTmp, { recursive: true, force: true });
+  }
+
+  console.log("  [PASS] 1. Unit invariants: canonical JSON, deep-stack safety, lock ownership, SQLite/JSONL restart durability.");
 }
 
 // ---------------------------------------------------------------------------
@@ -475,6 +552,59 @@ try {
     assert.equal(eAnonExplicit.status, 200, "Explicit client_id:'anon' must have isolated idempotency scope from omitted client_id");
     assert.equal(eAnonExplicit.headers.get("idempotency-replayed"), null);
     console.log("  [PASS] 2e. /agent/execute idempotent replay, 409 conflict, and scope isolation verified.");
+  }
+
+  // 2f. Cold daemon restart durability over HTTP: checkpoint creation replays cleanly after server restart
+  {
+    const coldKey = "cold_restart_http_idem_001";
+    const coldPayload = { action: "request_approval", action_type: "cold_restart_verify" };
+    const r1 = await fetch(`${baseUrl}/api/operator/inbox/resolve`, {
+      method: "POST",
+      headers: { ...authHeaders, "Idempotency-Key": coldKey },
+      body: JSON.stringify(coldPayload),
+    });
+    const j1 = await r1.json();
+    assert.equal(r1.status, 200);
+    const createdCheckpointId = j1.result.checkpoint.checkpoint_id;
+
+    // Stop first daemon and start fresh daemon pointing at the same hitlLedgerDir
+    await runtime.stop();
+    const runtime2 = await startServer({
+      port: 0,
+      bindHost: "127.0.0.1",
+      dashboardEnabled: true,
+      authToken: TOKEN,
+      publicSurfaceMode: "closed",
+      redisUrl: "",
+      auditLedgerPath: path.join(tempDir, "unified_audit_ledger.jsonl"),
+      hitlLedgerDir: path.join(tempDir, "hitl"),
+      hitlSecret: TOKEN,
+    });
+    try {
+      const baseUrl2 = `http://127.0.0.1:${runtime2.boundPort}`;
+      const authHeaders2 = { ...authHeaders, origin: baseUrl2 };
+      const r2 = await fetch(`${baseUrl2}/api/operator/inbox/resolve`, {
+        method: "POST",
+        headers: { ...authHeaders2, "Idempotency-Key": coldKey },
+        body: JSON.stringify(coldPayload),
+      });
+      const j2 = await r2.json();
+      assert.equal(r2.status, 200);
+      assert.equal(r2.headers.get("idempotency-replayed"), "true");
+      assert.equal(j2.idempotent_replay, true);
+      assert.equal(j2.result.checkpoint.checkpoint_id, createdCheckpointId, "Cold restart must replay exact prior checkpoint");
+
+      const rConflict = await fetch(`${baseUrl2}/api/operator/inbox/resolve`, {
+        method: "POST",
+        headers: { ...authHeaders2, "Idempotency-Key": coldKey },
+        body: JSON.stringify({ action: "request_approval", action_type: "different_after_restart" }),
+      });
+      assert.equal(rConflict.status, 409);
+      assert.equal((await rConflict.json()).code, "IDEMPOTENCY_KEY_CONFLICT");
+      console.log("  [PASS] 2f. Cold HTTP daemon restart replays SQLite-persisted Idempotency-Key cleanly.");
+    } finally {
+      await runtime2.stop();
+    }
   }
 } finally {
   await runtime.stop();

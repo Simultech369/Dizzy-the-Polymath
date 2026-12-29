@@ -15,7 +15,13 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 
-import { CognitiveMemoryEngine } from "../lib/cognitive_memory_engine.mjs";
+import {
+  CognitiveMemoryEngine,
+  previewCognitiveMemoryDecay,
+  runCognitiveMemoryDecay,
+  summarizeCognitiveMemoryLifecycle,
+} from "../lib/cognitive_memory_engine.mjs";
+import { startServer } from "../agent_server.mjs";
 import { createSourceSnapshot } from "../lib/context_sources.mjs";
 import { assembleContext } from "../lib/context_assembler.mjs";
 import { CitationGroundingVerifier } from "../lib/citation_grounding_verifier.mjs";
@@ -374,6 +380,173 @@ try {
     const sig = getMarkdownSourceSignature({ trustZone: "private_self" });
     assert.equal(sig.source_count, 2, "getMarkdownSourceSignature must exclude expired and hygiene_tainted docs");
     console.log("  [PASS] 4. md_retriever exact line_range, deep-body poison scan, public isolation, and source signature verified.");
+  }
+
+  // 5. Read-only summarizeCognitiveMemoryLifecycle telemetry (absent wiki + populated wiki with expiring/expired/archived/tainted counts)
+  {
+    const missingWiki = path.join(tempDir, "never_created_wiki");
+    const emptySummary = summarizeCognitiveMemoryLifecycle({ wikiRootPath: missingWiki, now: () => t0 });
+    assert.equal(emptySummary.wiki_exists, false);
+    assert.equal(emptySummary.status, "no_wiki_entries_yet");
+    assert.equal(emptySummary.total_entries, 0);
+    assert.equal(fs.existsSync(missingWiki), false, "Read-only telemetry must never create missing directories");
+
+    const telemetryWiki = path.join(tempDir, "telemetry_wiki");
+    const tEngine = new CognitiveMemoryEngine({ wikiRootPath: telemetryWiki, now: () => t0 });
+    const c1 = tEngine.capture({
+      content: "Security invariant: Always keep audit logs hash-chained.",
+      canonicalKey: "tel-durable",
+      memoryClass: "durable",
+      trustZone: "private_self",
+      confidence: 0.95,
+    });
+    const c2 = tEngine.capture({
+      content: "Paid public FAQ summary: expires within zone ceiling.",
+      canonicalKey: "tel-paid-soon",
+      memoryClass: "durable",
+      trustZone: "paid_public",
+      confidence: 0.8,
+    });
+    const c3 = tEngine.capture({
+      content: "Outside contact brief: short one-day TTL window.",
+      canonicalKey: "tel-outside-expired",
+      memoryClass: "durable",
+      trustZone: "outside_contact",
+      confidence: 0.8,
+    });
+    const toArchive = tEngine.capture({
+      content: "Temporary note ready for explicit decay archiving.",
+      canonicalKey: "tel-archive-me",
+      memoryClass: "expiring",
+      trustZone: "private_self",
+      expiresAt: new Date(t0.getTime() + 12 * 60 * 60 * 1000),
+      confidence: 0.8,
+    });
+    assert.equal(c1.decision, "captured");
+    assert.equal(c2.decision, "captured");
+    assert.equal(c3.decision, "captured");
+    assert.equal(toArchive.decision, "captured");
+    // Archive only the 12h private note at +24h, leaving outside_contact expired when checked at +5d
+    tEngine.decay({ now: new Date(t0.getTime() + 18 * 60 * 60 * 1000) });
+    assert.ok(toArchive.memory);
+
+    const tPlus5d = new Date(t0.getTime() + 5 * 24 * 60 * 60 * 1000);
+    const liveSummary = summarizeCognitiveMemoryLifecycle({ wikiRootPath: telemetryWiki, now: () => tPlus5d, expiringSoonDays: 3 });
+    assert.equal(liveSummary.wiki_exists, true);
+    assert.equal(liveSummary.status, "observed");
+    assert.equal(liveSummary.active_count, 3);
+    assert.equal(liveSummary.archived_count, 1);
+    assert.equal(liveSummary.expiring_soon_count, 1, "paid_public 7d entry at +5d has 2d left -> expiring_soon");
+    assert.equal(liveSummary.expired_count, 1, "outside_contact 1d entry at +5d is overdue expired");
+    assert.equal(liveSummary.by_zone.paid_public.ttl_ceiling_days, 7);
+    assert.equal(liveSummary.by_zone.outside_contact.ttl_ceiling_days, 1);
+
+    // Corrupt wiki entry missing canonical_key / memory_id must not crash read-only telemetry
+    fs.writeFileSync(
+      path.join(telemetryWiki, "entries", "corrupt_missing_keys.md"),
+      "---\nschema_version: dizzy.cognitive_memory.v1\nstatus: active\n---\n\n## Content\nBroken frontmatter\n",
+      "utf8"
+    );
+    const resilientSummary = summarizeCognitiveMemoryLifecycle({ wikiRootPath: telemetryWiki, now: () => tPlus5d, expiringSoonDays: 3 });
+    assert.equal(resilientSummary.wiki_exists, true);
+    assert.ok(resilientSummary.active_count >= 3);
+
+    // Dry-run decay preview must not mutate disk, archive anything, or double-count unique affected entries
+    const preview = previewCognitiveMemoryDecay({ wikiRootPath: telemetryWiki, now: () => tPlus5d });
+    assert.equal(preview.ok, true);
+    assert.equal(preview.dry_run, true);
+    assert.equal(preview.would_archive_expired_count, 1, "Preview should detect the 1 overdue outside_contact entry");
+    assert.equal(preview.total_candidates, preview.candidates.length, "total_candidates must count unique affected entries (no double-counting)");
+    assert.equal(summarizeCognitiveMemoryLifecycle({ wikiRootPath: telemetryWiki, now: () => tPlus5d }).expired_count, 1, "Preview must not mutate disk");
+
+    // Live HTTP POST /api/operator/memory-decay (dry-run -> confirm required -> committed + idempotent replay -> mass-assignment blocked)
+    const decayWiki = path.join(tempDir, "http_decay_wiki");
+    const pastT0 = new Date(Date.now() - 10 * 24 * 60 * 60 * 1000);
+    const dEng = new CognitiveMemoryEngine({ wikiRootPath: decayWiki, now: () => pastT0 });
+    dEng.capture({
+      content: "Outside contact brief from 10 days ago, now overdue.",
+      canonicalKey: "http-decay-expired",
+      memoryClass: "durable",
+      trustZone: "outside_contact",
+      confidence: 0.85,
+    });
+    const decayToken = "memory-decay-http-token-0123456789abcdef";
+    const prevDash = process.env.DIZZY_DASHBOARD_ENABLED;
+    process.env.DIZZY_DASHBOARD_ENABLED = "1";
+    const srv = await startServer({
+      port: 0,
+      host: "127.0.0.1",
+      authToken: decayToken,
+      cognitiveMemoryWikiRoot: decayWiki,
+      hitlLedgerDir: path.join(tempDir, "decay_hitl"),
+      auditLedgerPath: path.join(tempDir, "decay_audit.jsonl"),
+      idempotencyDbPath: path.join(tempDir, "decay_idemp.sqlite"),
+    });
+    try {
+      const baseUrl = `http://127.0.0.1:${srv.boundPort}`;
+      const authHeaders = {
+        Authorization: `Bearer ${decayToken}`,
+        "Content-Type": "application/json",
+      };
+      const dryRes = await fetch(`${baseUrl}/api/operator/memory-decay`, {
+        method: "POST",
+        headers: authHeaders,
+        body: JSON.stringify({ dry_run: true }),
+      });
+      assert.equal(dryRes.status, 200);
+      const dryJson = await dryRes.json();
+      assert.equal(dryJson.dry_run, true);
+      assert.equal(dryJson.would_archive_expired_count, 1);
+
+      const noConfirmRes = await fetch(`${baseUrl}/api/operator/memory-decay`, {
+        method: "POST",
+        headers: authHeaders,
+        body: JSON.stringify({ dry_run: false }),
+      });
+      assert.equal(noConfirmRes.status, 400);
+      assert.equal((await noConfirmRes.json()).code, "MEMORY_DECAY_CONFIRM_REQUIRED");
+
+      const extraFieldRes = await fetch(`${baseUrl}/api/operator/memory-decay`, {
+        method: "POST",
+        headers: authHeaders,
+        body: JSON.stringify({ dry_run: true, bypass_hitl: true }),
+      });
+      assert.equal(extraFieldRes.status, 400);
+
+      const commit1 = await fetch(`${baseUrl}/api/operator/memory-decay`, {
+        method: "POST",
+        headers: { ...authHeaders, "Idempotency-Key": "mem_decay_commit_1" },
+        body: JSON.stringify({ dry_run: false, confirm: true }),
+      });
+      assert.equal(commit1.status, 200);
+      const commit1Json = await commit1.json();
+      assert.equal(commit1Json.archived_count, 1);
+      assert.match(commit1Json.receipt.receipt_sha256, /^[a-f0-9]{64}$/i);
+      assert.equal(commit1Json.telemetry.expired_count, 0);
+
+      // Idempotent replay returns exact same receipt without re-running decay
+      const commit2 = await fetch(`${baseUrl}/api/operator/memory-decay`, {
+        method: "POST",
+        headers: { ...authHeaders, "Idempotency-Key": "mem_decay_commit_1" },
+        body: JSON.stringify({ dry_run: false, confirm: true }),
+      });
+      assert.equal(commit2.status, 200);
+      assert.equal(commit2.headers.get("idempotency-replayed"), "true");
+      const commit2Json = await commit2.json();
+      assert.equal(commit2Json.idempotent_replay, true);
+      assert.equal(commit2Json.receipt.receipt_sha256, commit1Json.receipt.receipt_sha256);
+
+      // Absent wiki commit stays read-only / non-destructive
+      const absentCommit = runCognitiveMemoryDecay({ wikiRootPath: path.join(tempDir, "never_exists_decay"), dryRun: false });
+      assert.equal(absentCommit.ok, true);
+      assert.equal(absentCommit.wiki_exists, false);
+      assert.equal(fs.existsSync(path.join(tempDir, "never_exists_decay")), false);
+    } finally {
+      if (prevDash === undefined) delete process.env.DIZZY_DASHBOARD_ENABLED;
+      else process.env.DIZZY_DASHBOARD_ENABLED = prevDash;
+      await srv.stop();
+    }
+    console.log("  [PASS] 5. Read-only lifecycle telemetry & live HTTP POST /api/operator/memory-decay (preview/confirm/idempotency) verified.");
   }
 } finally {
   for (const [k, v] of Object.entries(prevEnv)) {
