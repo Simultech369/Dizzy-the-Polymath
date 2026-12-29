@@ -209,6 +209,16 @@ try {
     const qwenSmoke = data.seat_smoke_matrix.find((seat) => seat.seat_id === "qwen_local");
     assert.ok(qwenSmoke, "configured qwen_local smoke row should be present");
     assert.equal(qwenSmoke.last_status, "not_observed");
+    assert.equal(
+      data.seat_smoke_matrix.some((seat) => seat.seat_id === "r1_local"),
+      false,
+      "disabled r1_local seat must not clutter seat_smoke_matrix",
+    );
+    assert.equal(
+      data.seat_smoke_matrix.some((seat) => seat.seat_id === "lfm3_local"),
+      true,
+      "enabled lfm3_local seat should appear in seat_smoke_matrix",
+    );
     assert.ok(data.telemetry_generated_at, "telemetry_generated_at should be present");
     assert.ok(data.council_freshness, "council_freshness should be present");
     assert.ok(typeof data.council_freshness.status === "string", "council_freshness.status should be a string");

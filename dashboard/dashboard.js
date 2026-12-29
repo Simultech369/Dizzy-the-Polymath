@@ -959,22 +959,30 @@ document.getElementById("console-records-body").addEventListener("click", (event
 });
 
 document.getElementById("btn-operator-signoff").addEventListener("click", async () => {
+  const btn = document.getElementById("btn-operator-signoff");
+  setButtonBusy(btn, "Recording...");
   try {
     const res = await fetchJson("/api/operator/signoff", { method: "POST" });
-    alert(res.message);
+    flashButtonDone(btn, "Simulated Sign-Off Recorded");
+    announceOperatorStatus(res.message || "Simulated sign-off recorded (fixture only).");
     await loadGovernanceData();
   } catch (e) {
-    alert("Sign-off failed: " + e.message);
+    resetButton(btn);
+    announceOperatorStatus(`Simulated sign-off failed: ${formatFetchError(e)}`);
   }
 });
 
 document.getElementById("btn-veto-override").addEventListener("click", async () => {
+  const btn = document.getElementById("btn-veto-override");
+  setButtonBusy(btn, "Recording...");
   try {
     const res = await fetchJson("/api/operator/veto", { method: "POST" });
-    alert(res.message);
+    flashButtonDone(btn, "Simulated Veto Recorded");
+    announceOperatorStatus(res.message || "Simulated veto recorded (fixture only).");
     await loadGovernanceData();
   } catch (e) {
-    alert("Veto failed: " + e.message);
+    resetButton(btn);
+    announceOperatorStatus(`Simulated veto failed: ${formatFetchError(e)}`);
   }
 });
 
@@ -2139,11 +2147,55 @@ async function loadOperatorInboxAndBudgets() {
     if (sessionVal) {
       const sessUsd = Number(budget.session_spend_usd || 0);
       const sessCap = Number(budget.limits?.max_cost_per_session_usd || 0.5);
-      sessionVal.textContent = `$${sessUsd.toFixed(4)} / $${sessCap.toFixed(2)} session cap`;
+      const localCostHint = (hourlyUsd === 0 && sessUsd === 0) ? " (local Ollama = $0.00 API cost; caps guard hosted APIs)" : "";
+      sessionVal.textContent = `$${sessUsd.toFixed(4)} / $${sessCap.toFixed(2)} session cap${localCostHint}`;
     }
     if (costInd) {
       costInd.textContent = isTripped ? "Cost Guard: Halted" : `Cost Guard: $${hourlyUsd.toFixed(2)}/$${hourlyCap.toFixed(2)}h`;
       costInd.className = `badge ${isTripped ? "badge-rose" : "badge-purple"}`;
+    }
+
+    const cpBadge = document.getElementById("control-plane-aggregate-badge");
+    const cpGrid = document.getElementById("control-plane-gates-grid");
+    const watchdogCount = items.filter((it) => String(it.category || it.kind || "").toLowerCase().includes("watchdog")).length;
+    const pressureLevel = String(healthRes?.daemon_hygiene?.pressure_level || "normal");
+    const allLiveHealthy = Boolean(healthRes?.ok) && !isTripped && watchdogCount === 0;
+    if (cpBadge) {
+      cpBadge.textContent = isTripped
+        ? "Spend Stopped"
+        : watchdogCount > 0
+          ? `Watchdog Alert (${watchdogCount})`
+          : allLiveHealthy
+            ? "Live Guards Armed"
+            : "Degraded";
+      cpBadge.className = `badge ${isTripped || watchdogCount > 0 || !healthRes?.ok ? "badge-rose" : "badge-emerald"}`;
+    }
+    if (cpGrid) {
+      const sessUsd = Number(budget.session_spend_usd || 0);
+      const sessCap = Number(budget.limits?.max_cost_per_session_usd || 0.5);
+      const reqCap = Number(budget.limits?.max_cost_per_request_usd || 0.1);
+      cpGrid.innerHTML = [
+        `<div class="card" style="padding: 0.85rem; border: 1px solid var(--border-color);">
+          <div style="font-size: 0.825rem; font-weight: 600; color: var(--text-main); margin-bottom: 0.25rem;">Runaway Watchdog</div>
+          <div style="font-size: 0.75rem; color: var(--text-muted);">Daemon pressure: ${escapeHtml(pressureLevel)}; live inbox alerts: ${watchdogCount}</div>
+          <div style="margin-top: 0.5rem;"><span class="badge ${watchdogCount > 0 ? "badge-rose" : "badge-primary"}" style="font-size: 0.7rem;">${watchdogCount > 0 ? `Halted (${watchdogCount} alert)` : "Armed (0 alerts)"}</span></div>
+        </div>`,
+        `<div class="card" style="padding: 0.85rem; border: 1px solid var(--border-color);">
+          <div style="font-size: 0.825rem; font-weight: 600; color: var(--text-main); margin-bottom: 0.25rem;">Cost Kill-Switch</div>
+          <div style="font-size: 0.75rem; color: var(--text-muted);">Cap: $${reqCap.toFixed(2)} req / $${sessCap.toFixed(2)} session ($${sessUsd.toFixed(4)} spent; local Ollama = $0.00)</div>
+          <div style="margin-top: 0.5rem;"><span class="badge ${isTripped ? "badge-rose" : isWarn ? "badge-amber" : "badge-emerald"}" style="font-size: 0.7rem;">${isTripped ? "Spend Stopped" : isWarn ? "Near Cap" : "Within Cap"}</span></div>
+        </div>`,
+        `<div class="card" style="padding: 0.85rem; border: 1px solid var(--border-color);">
+          <div style="font-size: 0.825rem; font-weight: 600; color: var(--text-main); margin-bottom: 0.25rem;">PII Safe Proxy</div>
+          <div style="font-size: 0.75rem; color: var(--text-muted);">Masks hosted egress; private_self blocks cloud routes</div>
+          <div style="margin-top: 0.5rem;"><span class="badge badge-emerald" style="font-size: 0.7rem;">Policy Enforced</span></div>
+        </div>`,
+        `<div class="card" style="padding: 0.85rem; border: 1px solid var(--border-color);">
+          <div style="font-size: 0.825rem; font-weight: 600; color: var(--text-main); margin-bottom: 0.25rem;">Shadow Comparator</div>
+          <div style="font-size: 0.75rem; color: var(--text-muted);">Offline route qualification (run npm run test:shadow-routing)</div>
+          <div style="margin-top: 0.5rem;"><span class="badge badge-primary" style="font-size: 0.7rem;">Offline Harness Only</span></div>
+        </div>`,
+      ].join("");
     }
 
     if (healthSummary) {
@@ -2187,6 +2239,11 @@ async function loadOperatorInboxAndBudgets() {
     if (budgetBadge) {
       budgetBadge.textContent = "Degraded";
       budgetBadge.className = "badge badge-rose";
+    }
+    const cpBadgeErr = document.getElementById("control-plane-aggregate-badge");
+    if (cpBadgeErr) {
+      cpBadgeErr.textContent = "Degraded";
+      cpBadgeErr.className = "badge badge-rose";
     }
     announceOperatorStatus("Operator inbox degraded: local API unavailable.");
   } finally {

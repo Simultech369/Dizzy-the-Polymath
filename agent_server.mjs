@@ -1679,7 +1679,7 @@ export async function createRuntime(opts = {}) {
       function buildSeatSmokeMatrix({ receipts = [], options = [] } = {}) {
         const bySeat = new Map();
         for (const option of options) {
-          if (!option?.seat_id) continue;
+          if (!option?.seat_id || option.enabled === false) continue;
           bySeat.set(option.seat_id, {
             seat_id: option.seat_id,
             label: option.label || option.seat_id,

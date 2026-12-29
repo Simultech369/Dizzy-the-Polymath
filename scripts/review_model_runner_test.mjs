@@ -248,6 +248,19 @@ assert.equal(lfmLocalTarget.model, "lfm3:1.7b");
 assert.equal(lfmLocalTarget.model_profile.expected_latency_band, "local_cpu_fast");
 assert.match(lfmLocalTarget.baseUrl, /^http:\/\/(127\.0\.0\.1|localhost):11434\/v1$/);
 
+const lfmFastExecuted = await executeReviewerModelReview({
+  plan,
+  reviewer: { role_key: "lfm3_local", primary_model: "lfm3:1.7b", lens: "fast local triage" },
+  diffText: "diff",
+  reviewProfile: "local_fast",
+  generateText: async ({ reasoningEffort, responseFormat }) => {
+    assert.equal(reasoningEffort, "none", "local_fast lfm3 review must pass reasoningEffort=none to avoid burning max_tokens in thinking");
+    assert.deepEqual(responseFormat, { type: "json_object" });
+    return JSON.stringify({ summary: "LFM3 fast JSON ok.", findings: [], disagreements: [] });
+  },
+});
+assert.equal(lfmFastExecuted.status, "submitted");
+
 const groqTarget = resolveReviewerExecutionTarget(
   { role_key: "gemma3_local", primary_model: "llama-3.1-8b-instant", lens: "fast cloud sanity" },
   { allowCloud: true, trustZone: "trusted_collaborator", cloudProvider: "groq", cloudApiKey: "test-key" },

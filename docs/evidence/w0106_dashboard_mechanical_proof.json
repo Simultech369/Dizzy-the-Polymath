@@ -4,9 +4,9 @@
   "status": "VERIFIED_MECHANICAL_PROOF",
   "evidence_scope": "Deterministic local HTTP, session-cookie, DOM-structure, anti-slop, and Operator Inbox/Budget API contract proof (zero headless-browser dependencies; visual pixel screenshots remain offline operator-captured evidence).",
   "assets": {
-    "html_sha256": "F6A475ED3CCD02554B4F094B6E3B0367048B67E1A6FC1416F255A823B54CDA0B",
-    "js_sha256": "24265BA1DDAD81C54EA0267473964CFAD12A72BF8212AAC24F81A34DBBC5D8A3",
-    "combined_surface_digest": "AF4823CC06C98423BDA05C8CFA8BBA71B8C7BBF7D6A4292C06A92855D919C711"
+    "html_sha256": "9B317E9329D13DC790AB7C9512E2A840182DA47CBB0A2E3D87367108FB2625F1",
+    "js_sha256": "869A8209ACDE5EEC5889D723368DC9761331487525C4E2E92E622DEC03FCAB14",
+    "combined_surface_digest": "2BC0C5C19B487469CB1F641A3B92BAD2A67FF088217D8E8689A01A1D2A98FB97"
   },
   "anti_slop": {
     "banned_terms_checked": 11,
