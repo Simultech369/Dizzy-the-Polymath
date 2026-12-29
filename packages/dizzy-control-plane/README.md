@@ -1,6 +1,9 @@
 # `@simultech369/dizzy-control-plane`
 
-Zero-dependency, fail-closed safety control plane and **x402 v2 payment interceptor** for autonomous AI agents on Base (compatible with `@x402/fetch`, Coinbase AgentKit, LangChain, and standalone `viem`/`ethers` wallets).
+[![x402 Community Tools](https://img.shields.io/badge/x402_Foundation-Community_Tools_Listed-0052FF?style=flat)](https://github.com/x402-foundation/community-tools/pull/20)
+[![npm version](https://img.shields.io/badge/npm-0.2.0-CB3837?style=flat&logo=npm&logoColor=white)](https://www.npmjs.com/package/@simultech369/dizzy-control-plane)
+
+Zero-dependency, fail-closed safety control plane and **x402 v2 payment interceptor** for autonomous AI agents on Base (compatible with `@x402/fetch`, Coinbase AgentKit, LangChain, and standalone `viem`/`ethers` wallets). Listed in the official [`x402-foundation/community-tools`](https://github.com/x402-foundation/community-tools/pull/20) directory.
 
 ## Why This Exists
 
