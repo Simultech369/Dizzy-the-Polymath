@@ -4236,7 +4236,7 @@ async function testDashboardOperatorConsoleApis() {
     assert.doesNotMatch(html, /System Memory \/ VRAM/);
     const dashboardScript = await fetch(`${baseUrl}/assets/dashboard.js`, { headers: { authorization: `Bearer ${STRONG_TEST_AUTH_TOKEN}` } }).then((r) => r.text());
     assert.match(dashboardScript, /operator-execute/);
-    assert.match(dashboardScript, /Export complete/);
+    assert.match(dashboardScript, /Export snapshot (?:ready|verified)/);
     assert.match(dashboardScript, /Record revoked/);
     assert.match(dashboardScript, /formatExpiry/);
     assert.match(dashboardScript, /memory-bar-fill/);

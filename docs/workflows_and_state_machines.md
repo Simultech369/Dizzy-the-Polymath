@@ -34,6 +34,8 @@ Executable state-machine definitions live in [`lib/workflow_state_machines.mjs`]
 | `consistency_boundary_promotion` | Dizzy + CouncilEngine | `SYNTHETIC_REHEARSAL -> LOCAL_RECEIPT_VERIFIED -> GLOBAL_CONSENSUS_FINALIZED` | `dizzy.trajectory_contract_receipt.v1` | `npm run test:consistency-boundary` |
 | `council_verification_bridge` | Dizzy + CouncilEngine | `queued -> verifying -> waiting_for_approval -> approved \| rejected \| blocked` | `dizzy.node_python_council_bridge_contract.v1` | `npm run test:dizzy-council-contract` |
 | `client_continuity_retention` | Dizzy | `clean_start -> reused_scoped_context -> exported \| pruned_expired \| deleted_by_operator` | `runtime/continuity/*.json` | `npm test` |
+| `export_verify` | Dizzy | `draft -> exported -> verified \| verification_failed \| revoked` | `dizzy.workflow_transition_receipt.v1` | `npm run test:workflow-states` |
+| `policy_containment` | Dizzy | `normal -> contained -> resolved -> normal \| contained` | `runtime/active_policy_state.json` | `npm run test:workflow-states && npm run check:active-policy` |
 | `dashboard_ui_lifecycle` | Dizzy | `booting -> checking_session -> loading_data -> ready \| degraded_offline \| auth_required` | Browser `localStorage` prefs + session cookie | `npm run test:dashboard-public-surface` |
 
 ---

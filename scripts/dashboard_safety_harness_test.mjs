@@ -136,4 +136,37 @@ for (const route of dashboardRoutes) {
 
 assert.equal(packageJson.scripts["test:dashboard-safety"], "node ./scripts/dashboard_safety_harness_test.mjs");
 
+// Mechanical UI craft & accessibility guards (Wave 4 + Dashboard Craft):
+// 1. prefers-reduced-motion disables button press transform in CSS AND controls scrollIntoView in JS
+assert.match(html, /@media\s*\(prefers-reduced-motion:\s*reduce\)/);
+assert.match(html, /\.btn:active:not\(:disabled\)\s*\{\s*transform:\s*none\s*!important;/);
+assert.equal(dashboardJs.includes("function prefersReducedMotion()"), true, "dashboard.js must expose prefersReducedMotion()");
+assert.doesNotMatch(
+  dashboardJs,
+  /scrollIntoView\(\s*\{\s*behavior:\s*["']smooth["']/,
+  "dashboard.js must never hardcode behavior:'smooth' without checking prefersReducedMotion()"
+);
+
+// 2. Numeric table columns must carry data-numeric / numeric-col for right-aligned tabular figures
+const numericHeaders = root.querySelectorAll("th[data-numeric]");
+assert.ok(numericHeaders.length >= 4, `Expected >= 4 numeric <th> headers with data-numeric, found ${numericHeaders.length}`);
+assert.equal(
+  dashboardJs.includes('<td data-numeric class="numeric-col"'),
+  true,
+  "dashboard.js must mark rendered numeric table cells with data-numeric class='numeric-col'"
+);
+
+// 3. Primary mutate handlers must attach Idempotency-Key and disable buttons while in flight
+assert.equal(
+  dashboardJs.includes("acquirePendingIdempotencyKey"),
+  true,
+  "dashboard.js must manage retry-safe pending idempotency keys across primary mutates"
+);
+assert.equal(
+  (dashboardJs.match(/"Idempotency-Key":\s*idempotencyKey/g) || []).length >= 4,
+  true,
+  "All 4 primary dashboard mutates (inbox resolve, execute, local review, budget reset) must send Idempotency-Key"
+);
+assert.match(dashboardJs, /async function runOperatorExecute\(\)[\s\S]*?setButtonBusy\(/);
+
 console.log(`DASHBOARD_SAFETY_HARNESS_TESTS_OK ids=${jsIds.length} routes=${dashboardRoutes.length}`);

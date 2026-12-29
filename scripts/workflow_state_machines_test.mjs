@@ -12,12 +12,18 @@ import {
   WORKFLOW_CATALOG,
   HUMAN_APPROVAL_STATES,
   STREAMING_STATES,
+  EXPORT_VERIFY_STATES,
+  POLICY_CONTAINMENT_STATES,
   IllegalWorkflowTransitionError,
   createHumanApprovalStateMachine,
   createStreamStateMachine,
+  createExportVerifyStateMachine,
+  createPolicyContainmentStateMachine,
 } from "../lib/workflow_state_machines.mjs";
 import { HitlApprovalGateway } from "../lib/hitl_approval_gateway.mjs";
 import { StreamingLatencyTracker } from "../lib/sse_stream.mjs";
+import { ActivePolicyEngine } from "../lib/active_policy_engine.mjs";
+import { exportClientContinuity } from "../lib/client_continuity.mjs";
 
 console.log("=== Phase 0.5: Explicit Workflow State Machines & Crash Resume Suite ===");
 
@@ -174,6 +180,19 @@ try {
     (err) => err instanceof IllegalWorkflowTransitionError && err.fromState === "cancelled"
   );
 
+  // Verify cancelRun via resumeToken ONLY cancels BOTH checkpoint AND linked run (zero ghost Inbox item)
+  const r3 = gw3.startRun({
+    runId: "run_cancel_token_only_003",
+    actionType: "token_only_cancel",
+    actionPayload: { target: "sandbox" },
+  });
+  const req3 = gw3.requestApproval(r3.run_id);
+  gw3.resolveCheckpoint({ resumeToken: req3.resume_token, action: "APPROVE", approverId: "operator_josh" });
+  const cancelledByToken = gw3.cancelRun({ resumeToken: req3.resume_token, reason: "Cancelled by token only" });
+  assert.equal(cancelledByToken.workflow_state, HUMAN_APPROVAL_STATES.CANCELLED);
+  assert.equal(gw3.getRun(r3.run_id).workflow_state, HUMAN_APPROVAL_STATES.CANCELLED, "Linked run must be cancelled when cancelling by resumeToken only");
+  assert.equal(gw3.listRecoverableRuns().some((r) => r.run_id === r3.run_id), false, "Cancelled run must not remain as a phantom recoverable run");
+
   // Verify hash-chained audit log across all 3 crash-recovered gateway instances!
   const auditCheck = gw3.verifyAuditLog();
   assert.equal(auditCheck.valid, true);
@@ -235,5 +254,108 @@ const hm = createHumanApprovalStateMachine({ runId: "hm_unit_01" });
 assert.equal(hm.state, "running");
 assert.deepEqual(hm.getAllowedNextStates(), ["waiting_for_approval", "cancelled"]);
 console.log("  [PASS] Streaming state machine transitions and illegal jump guards verified.");
+
+// 4. Export/Verify State Machine: draft -> exported -> verified | verification_failed | revoked
+console.log("[Test 4] Verifying explicit export_verify state machine and illegal jump failures...");
+const evm = createExportVerifyStateMachine({ exportId: "exp_test_01" });
+assert.equal(evm.state, EXPORT_VERIFY_STATES.DRAFT);
+assert.throws(
+  () => evm.transition(EXPORT_VERIFY_STATES.VERIFIED),
+  (err) => err instanceof IllegalWorkflowTransitionError && err.fromState === "draft" && err.toState === "verified"
+);
+evm.transition(EXPORT_VERIFY_STATES.EXPORTED, { reason: "snapshot_written" });
+evm.transition(EXPORT_VERIFY_STATES.VERIFICATION_FAILED, { reason: "checksum_mismatch" });
+assert.throws(
+  () => evm.transition(EXPORT_VERIFY_STATES.VERIFIED),
+  (err) => err instanceof IllegalWorkflowTransitionError && err.fromState === "verification_failed" && err.toState === "verified"
+);
+evm.transition(EXPORT_VERIFY_STATES.EXPORTED, { reason: "clean_reexport" });
+evm.transition(EXPORT_VERIFY_STATES.VERIFIED, { reason: "sha256_verified" });
+evm.transition(EXPORT_VERIFY_STATES.REVOKED, { reason: "operator_revoked" });
+assert.equal(evm.isTerminal(), true);
+assert.throws(
+  () => evm.transition(EXPORT_VERIFY_STATES.EXPORTED),
+  (err) => err instanceof IllegalWorkflowTransitionError && err.fromState === "revoked"
+);
+console.log("  [PASS] export_verify FSM transitions and illegal jumps verified.");
+
+// 5. Policy Containment State Machine: normal -> contained -> resolved -> normal | contained
+console.log("[Test 5] Verifying policy_containment state machine and ActivePolicyEngine integration...");
+const pcm = createPolicyContainmentStateMachine({ policyId: "pol_test_01" });
+assert.equal(pcm.state, POLICY_CONTAINMENT_STATES.NORMAL);
+assert.throws(
+  () => pcm.transition(POLICY_CONTAINMENT_STATES.RESOLVED),
+  (err) => err instanceof IllegalWorkflowTransitionError && err.fromState === "normal" && err.toState === "resolved"
+);
+pcm.transition(POLICY_CONTAINMENT_STATES.CONTAINED, { reason: "anomaly_spike" });
+assert.throws(
+  () => pcm.transition(POLICY_CONTAINMENT_STATES.NORMAL),
+  (err) => err instanceof IllegalWorkflowTransitionError && err.fromState === "contained" && err.toState === "normal"
+);
+pcm.transition(POLICY_CONTAINMENT_STATES.RESOLVED, { reason: "operator_resolved" });
+pcm.transition(POLICY_CONTAINMENT_STATES.NORMAL, { reason: "post_resolution_clean_eval" });
+
+const policyTmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "dizzy-policy-fsm-"));
+try {
+  const policyEngine = new ActivePolicyEngine({
+    configPath: path.join(policyTmpDir, "policy_config.json"),
+    statePath: path.join(policyTmpDir, "policy_state.json"),
+    ledgerPath: path.join(policyTmpDir, "friction.jsonl"),
+    quarantinePath: path.join(policyTmpDir, "quarantine"),
+  });
+  assert.equal(policyEngine.state.workflow_state, POLICY_CONTAINMENT_STATES.NORMAL);
+  assert.equal(policyEngine.state.containment_active, false);
+
+  const baseline = [
+    { id: "f1", friction_type: "latency", severity: 1, frequency: "once" },
+    { id: "f2", friction_type: "latency", severity: 1, frequency: "once" },
+    { id: "f3", friction_type: "latency", severity: 2, frequency: "once" },
+    { id: "f4", friction_type: "latency", severity: 1, frequency: "once" },
+    { id: "f5", friction_type: "latency", severity: 1, frequency: "once" },
+  ];
+  const containedState = policyEngine.evaluate({ id: "f6", friction_type: "latency", severity: 5, frequency: "chronic" }, baseline);
+  assert.equal(containedState.workflow_state, POLICY_CONTAINMENT_STATES.CONTAINED);
+  assert.equal(containedState.containment_active, true);
+
+  policyEngine.resolveContainment("Operator verified transient local CPU load spike.");
+  assert.equal(policyEngine.state.workflow_state, POLICY_CONTAINMENT_STATES.RESOLVED);
+  assert.equal(policyEngine.state.containment_active, false);
+
+  const backNormal = policyEngine.evaluate({ id: "f7", friction_type: "latency", severity: 1, frequency: "once" }, baseline);
+  assert.equal(backNormal.workflow_state, POLICY_CONTAINMENT_STATES.NORMAL);
+  assert.equal(backNormal.containment_active, false);
+
+  // Illegal transition: resolving containment when already normal must throw IllegalWorkflowTransitionError
+  assert.throws(
+    () => policyEngine.resolveContainment("Cannot resolve when already normal"),
+    (err) => err instanceof IllegalWorkflowTransitionError && err.fromState === "normal" && err.toState === "resolved"
+  );
+
+  // Fail-closed on corrupt state file on disk
+  fs.writeFileSync(path.join(policyTmpDir, "policy_state.json"), "{corrupt_json", "utf8");
+  const corruptReader = new ActivePolicyEngine({
+    configPath: path.join(policyTmpDir, "policy_config.json"),
+    statePath: path.join(policyTmpDir, "policy_state.json"),
+    ledgerPath: path.join(policyTmpDir, "friction.jsonl"),
+    quarantinePath: path.join(policyTmpDir, "quarantine"),
+  });
+  assert.equal(corruptReader.state.workflow_state, POLICY_CONTAINMENT_STATES.CONTAINED, "Corrupt state JSON must fail closed to contained");
+  assert.equal(corruptReader.state.containment_active, true);
+
+  // Runtime exportClientContinuity emits explicit export_verify workflow_state & export_sha256
+  const exportSnap = exportClientContinuity({
+    client_id: "fsm_client",
+    service_id: "fsm_service",
+    historyPath: path.join(policyTmpDir, "history.jsonl"),
+    conversationsDir: path.join(policyTmpDir, "convos"),
+  });
+  assert.equal(exportSnap.ok, true);
+  assert.equal(exportSnap.workflow_state, EXPORT_VERIFY_STATES.EXPORTED);
+  assert.match(exportSnap.export_sha256, /^[a-f0-9]{64}$/);
+  assert.equal(exportSnap.export_transition_receipt.to_state, EXPORT_VERIFY_STATES.EXPORTED);
+} finally {
+  fs.rmSync(policyTmpDir, { recursive: true, force: true });
+}
+console.log("  [PASS] policy_containment FSM & ActivePolicyEngine integration verified.");
 
 console.log("\nWORKFLOW_STATE_MACHINES_TESTS_OK\n");

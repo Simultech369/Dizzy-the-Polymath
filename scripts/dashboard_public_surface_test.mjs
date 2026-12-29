@@ -140,14 +140,18 @@ async function assertLocalReviewFailureRendersReceipt(source) {
     },
   };
 
+  let capturedHeaders = null;
   const context = {
     document: {
       getElementById: (id) => elements[id] || null,
       querySelectorAll: () => [],
     },
-    fetchJson: async () => {
+    fetchJson: async (_url, opts = {}) => {
+      capturedHeaders = opts.headers || null;
       throw fakeError;
     },
+    setTimeout,
+    clearTimeout,
     console,
   };
 
@@ -159,6 +163,10 @@ globalThis.runTest = runLocalReview;
 `;
   vm.runInContext(testScript, context);
   await context.runTest();
+  assert(
+    capturedHeaders && typeof capturedHeaders["Idempotency-Key"] === "string" && capturedHeaders["Idempotency-Key"].length > 8,
+    "Local review POST must attach a non-empty Idempotency-Key header"
+  );
   const receiptElem = elements["local-review-receipt"];
   const statusElem = elements["local-review-status"];
   assert.equal(receiptElem.style.display, "block", "Failed review must show receipt element");
