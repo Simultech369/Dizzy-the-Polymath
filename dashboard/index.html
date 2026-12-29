@@ -1394,7 +1394,7 @@
           </div>
 
           <!-- Pluralistic Consensus & Operator Veto -->
-          <div class="console-panel">
+          <div class="console-panel dev-only">
             <h3>Simulated Governance Fixture</h3>
             <div class="warning-banner" style="font-size: 0.825rem; padding: 0.75rem 1rem; justify-content: center;">
               <strong>Simulation only:</strong> This panel is a visual fixture. It is not a promotion receipt or live multi-agent signature chain.
@@ -1479,31 +1479,27 @@
                 <span class="status-dot" style="color: var(--cyan);"></span>
                 <span>Control-Plane Invariant &amp; Safety Gates</span>
               </div>
-              <span class="badge badge-emerald" id="control-plane-aggregate-badge">Guards Armed</span>
+              <span class="badge badge-primary" id="control-plane-aggregate-badge">Awaiting telemetry</span>
             </div>
             <div style="font-size: 0.825rem; color: var(--text-muted); margin-bottom: 1rem;">
-              Fail-closed runtime sentinels mediating execution budgets, agent boundaries, and cryptographic verification.
+              Live runtime gate status derived from local operator telemetry (not a hosted SLA or external certification).
             </div>
             <div id="control-plane-gates-grid" style="display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 1rem;">
               <div class="card" style="padding: 0.85rem; border: 1px solid var(--border-color);">
                 <div style="font-size: 0.825rem; font-weight: 600; color: var(--text-main); margin-bottom: 0.25rem;">Runaway Watchdog</div>
-                <div style="font-size: 0.75rem; color: var(--text-muted);">Spin &amp; cycle limit: 25 steps max</div>
-                <div style="margin-top: 0.5rem;"><span class="badge badge-primary" style="font-size: 0.7rem;">Active (0 spins)</span></div>
+                <div style="font-size: 0.75rem; color: var(--text-muted);">Awaiting health telemetry...</div>
               </div>
               <div class="card" style="padding: 0.85rem; border: 1px solid var(--border-color);">
                 <div style="font-size: 0.825rem; font-weight: 600; color: var(--text-main); margin-bottom: 0.25rem;">Cost Kill-Switch</div>
-                <div style="font-size: 0.75rem; color: var(--text-muted);">Cap: $0.10 req / $0.50 session</div>
-                <div style="margin-top: 0.5rem;"><span class="badge badge-emerald" style="font-size: 0.7rem;">Within Budget</span></div>
+                <div style="font-size: 0.75rem; color: var(--text-muted);">Awaiting budget telemetry...</div>
               </div>
               <div class="card" style="padding: 0.85rem; border: 1px solid var(--border-color);">
                 <div style="font-size: 0.825rem; font-weight: 600; color: var(--text-main); margin-bottom: 0.25rem;">PII Safe Proxy</div>
-                <div style="font-size: 0.75rem; color: var(--text-muted);">Reversible surrogate masking</div>
-                <div style="margin-top: 0.5rem;"><span class="badge badge-emerald" style="font-size: 0.7rem;">Zero Outbound Egress</span></div>
+                <div style="font-size: 0.75rem; color: var(--text-muted);">Awaiting policy status...</div>
               </div>
               <div class="card" style="padding: 0.85rem; border: 1px solid var(--border-color);">
                 <div style="font-size: 0.825rem; font-weight: 600; color: var(--text-main); margin-bottom: 0.25rem;">Shadow Comparator</div>
-                <div style="font-size: 0.75rem; color: var(--text-muted);">Offline route qualification</div>
-                <div style="margin-top: 0.5rem;"><span class="badge badge-primary" style="font-size: 0.7rem;">0 Regressions</span></div>
+                <div style="font-size: 0.75rem; color: var(--text-muted);">Offline qualification harness</div>
               </div>
             </div>
           </div>

@@ -222,6 +222,7 @@ async function runIntegrationTests() {
         assert.equal(defaultLocalRes.kind, "reply");
         assert.equal(requests.length, 1);
         assert.equal(requests[0].body.model, "lfm3:1.7b");
+        assert.equal(requests[0].body.reasoning_effort, "none", "Local lfm3 chat should default reasoning_effort to none on CPU");
         const compactDefaultSys = requests[0].body.messages.find((m) => m.role === "system")?.content || "";
         assert.match(compactDefaultSys, /prompt_profile=compact_local_cpu/, "Default local backend should use compact CPU prompt profile");
         assert.ok(compactDefaultSys.length < 2000, `Default local system prompt must stay < 2000 chars, got ${compactDefaultSys.length}`);
