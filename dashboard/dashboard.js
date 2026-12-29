@@ -1,3 +1,9 @@
+function prefersReducedMotion() {
+  return typeof window !== "undefined"
+    && typeof window.matchMedia === "function"
+    && window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+}
+
 function escapeHtml(text) {
   if (!text) return "";
   return String(text)
@@ -13,6 +19,43 @@ function formatFetchError(error) {
   const code = error?.code ? ` ${String(error.code)}` : "";
   const message = String(error?.message || "Unknown error").trim();
   return `${status}${code}: ${message}`;
+}
+
+let clientIdempotencySeq = 0;
+const pendingClientIdempotencyKeys = new Map();
+
+function buildClientIdempotencyKey(action, token) {
+  clientIdempotencySeq += 1;
+  const safeAction = String(action || "act").replace(/[^A-Za-z0-9_-]/g, "").slice(0, 24) || "act";
+  const tokenHint = String(token || "").replace(/[^A-Za-z0-9_-]/g, "").slice(-12) || "op";
+  const rand = typeof crypto !== "undefined" && typeof crypto.randomUUID === "function"
+    ? crypto.randomUUID().replace(/-/g, "").slice(0, 12)
+    : `${Date.now().toString(36)}_${clientIdempotencySeq}_${Math.random().toString(36).slice(2, 8)}`;
+  return `op_${safeAction}_${tokenHint}_${rand}`.slice(0, 128);
+}
+
+function acquirePendingIdempotencyKey(slot, payloadFingerprint, action, hint) {
+  const existing = pendingClientIdempotencyKeys.get(slot);
+  if (existing && existing.payloadFingerprint === payloadFingerprint) {
+    return existing.key;
+  }
+  const key = buildClientIdempotencyKey(action, hint);
+  pendingClientIdempotencyKeys.set(slot, { key, payloadFingerprint });
+  return key;
+}
+
+function shouldKeepIdempotencyKeyOnError(error) {
+  const status = Number(error?.status);
+  const code = String(error?.code || error?.body?.code || "");
+  if (code === "IDEMPOTENCY_IN_FLIGHT") return true;
+  if (!Number.isFinite(status) || status === 0 || status >= 500 || status === 408 || status === 429) {
+    return true;
+  }
+  return false;
+}
+
+function settlePendingIdempotencyKey(slot, { clear = true } = {}) {
+  if (clear) pendingClientIdempotencyKeys.delete(slot);
 }
 
 const DASHBOARD_SLASH_COMMANDS = Object.freeze({
@@ -161,9 +204,9 @@ async function runSearch() {
       return `
         <tr>
           <td><span class="file-path">${escapeHtml(snippet.id)}</span></td>
-          <td>${Math.round((snippet.confidence ?? 1) * 100)}%</td>
-          <td>${Math.round((snippet.decay ?? 1) * 100)}%</td>
-          <td style="font-weight: bold; color: var(--emerald);">${Number(snippet.score).toFixed(2)}</td>
+          <td data-numeric class="numeric-col">${Math.round((snippet.confidence ?? 1) * 100)}%</td>
+          <td data-numeric class="numeric-col">${Math.round((snippet.decay ?? 1) * 100)}%</td>
+          <td data-numeric class="numeric-col" style="font-weight: bold; color: var(--emerald);">${Number(snippet.score).toFixed(2)}</td>
           <td>${reasons || '<span style="color:var(--text-muted); font-size:0.8rem;">None</span>'}</td>
         </tr>
       `;
@@ -212,7 +255,10 @@ function setPanel(id, html, { focus = false } = {}) {
   const el = document.getElementById(id);
   el.innerHTML = html;
   if (focus) {
-    el.closest(".console-panel")?.scrollIntoView({ behavior: "smooth", block: "nearest" });
+    el.closest(".console-panel")?.scrollIntoView({
+      behavior: prefersReducedMotion() ? "auto" : "smooth",
+      block: "nearest",
+    });
   }
 }
 
@@ -300,19 +346,29 @@ function renderReceiptSummary(receipt, raw = receipt, { focus = false } = {}) {
 
 function renderExecutionTrace(result, raw = result) {
   const retained = result.retention_scope === "conversation_only";
-  const failedText = String(result.text || "").toLowerCase().includes("failed");
-  const tone = result.ok === false ? "danger" : failedText ? "warning" : "success";
+  const blockedReason = raw?.router_receipt?.fallback?.blocked_reason
+    || raw?.router_receipt?.routing_policy?.fail_closed_reason
+    || "";
+  const routingFailedClosed = raw?.router_receipt?.routing_policy?.status === "failed_closed";
+  const explicitErrorPrefix = /^(?:security exception|error|dispatch failed|blocked by policy):/i.test(String(result.text || "").trim());
+  const hasStructuredWarning = Boolean(blockedReason || routingFailedClosed || raw?.error || explicitErrorPrefix);
+  const hasError = result.ok === false || hasStructuredWarning;
+  const tone = result.ok === false ? "danger" : hasStructuredWarning ? "warning" : "success";
   const title = result.ok === false
     ? "Execution failed"
-    : retained
-      ? "Client continuity record created"
-      : "Ephemeral execution complete";
+    : hasStructuredWarning
+      ? "Execution blocked or degraded"
+      : retained
+        ? "Client continuity record created"
+        : "Ephemeral execution complete";
   setPanel("console-trace", `
     ${summaryCard({
       title,
       tone,
       lines: [
-        retained ? "This run was retained as client-scoped continuity." : "No continuity record was retained.",
+        hasError
+          ? (blockedReason ? `Blocked/degraded reason: ${blockedReason}` : "Server returned a blocked or error response; inspect details below.")
+          : (retained ? "This run was retained as client-scoped continuity." : "No continuity record was retained."),
         result.text ? `Assistant result: ${previewText(result.text)}` : `Result kind: ${result.kind || "unknown"}`,
       ],
       facts: [
@@ -353,16 +409,34 @@ function renderExportTrace(result, raw = result) {
   const exclusions = result.redaction?.excludes?.length
     ? result.redaction.excludes.join(", ")
     : "standard private/sensitive exclusions";
+  const workflowState = String(result.workflow_state || (result.export_sha256 ? "exported" : "exported")).toLowerCase();
+  const isVerified = workflowState === "verified" || result.checksum_verified === true || result.verified === true;
+  const isFailed = result.ok === false || workflowState === "verification_failed" || workflowState === "revoked";
+  const tone = isFailed ? "danger" : isVerified ? "success" : "";
+  const title = isFailed
+    ? "Export verification failed or revoked"
+    : isVerified
+      ? "Export snapshot verified"
+      : "Export snapshot ready";
+  const statusLine = isFailed
+    ? "Export snapshot cannot be trusted; inspect state and error details."
+    : isVerified
+      ? "Retained client continuity snapshot exported and verified."
+      : (result.export_sha256
+        ? "Staging snapshot exported with SHA-256 digest (verify digest separately before external trust)."
+        : "Staging snapshot exported for local inspection (unverified JSON).");
   setPanel("console-trace", `
     ${summaryCard({
-      title: "Export complete",
-      tone: "success",
+      title,
+      tone,
       lines: [
-        "The retained client continuity record was exported for inspection.",
+        statusLine,
         `Redaction excludes: ${exclusions}`,
       ],
       facts: [
         { label: "Record", value: result.conversation_key || "unknown" },
+        { label: "Workflow state", value: workflowState },
+        { label: "Digest", value: result.export_sha256 ? `${String(result.export_sha256).slice(0, 16)}...` : "none" },
         { label: "History rows", value: String(result.counts?.history_rows ?? 0) },
         { label: "Conversation rows", value: String(result.counts?.conversation_rows ?? 0) },
         { label: "Format", value: result.format || "json" },
@@ -500,7 +574,7 @@ function renderRecords(report) {
         <td><span class="file-path">${escapeHtml(record.conversation_key)}</span></td>
         <td>${escapeHtml(record.client_id || "unknown")}</td>
         <td>${escapeHtml(record.service_id || "unknown")}</td>
-        <td>${Number(record.history?.rows ?? 0)}</td>
+        <td data-numeric class="numeric-col">${Number(record.history?.rows ?? 0)}</td>
         <td>${expiry}</td>
         <td>
           <div class="record-actions">
@@ -526,6 +600,8 @@ async function loadContinuityRecords() {
 }
 
 async function runOperatorExecute() {
+  const button = document.getElementById("console-execute-button");
+  if (button?.disabled) return;
   const brief = document.getElementById("console-brief").value.trim();
   const continuityMode = document.getElementById("console-continuity-mode").value;
   const payload = {
@@ -534,14 +610,31 @@ async function runOperatorExecute() {
     client_id: document.getElementById("console-client-id").value.trim(),
     service_id: document.getElementById("console-service-id").value.trim(),
   };
+  const payloadJson = JSON.stringify(payload);
+  const idempotencySlot = "operator_execute";
+  const idempotencyKey = acquirePendingIdempotencyKey(
+    idempotencySlot,
+    payloadJson,
+    "execute",
+    payload.client_id || continuityMode || "brief"
+  );
+  setButtonBusy(button, "Executing...");
+  const slowTimer = setTimeout(() => {
+    announceOperatorStatus("Waiting for server execution confirmation...");
+  }, 400);
   setTrace({ status: "running", request: payload });
   setReceipt("Running...");
   try {
     const result = await fetchJson("/api/operator-execute", {
       method: "POST",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify(payload),
+      headers: {
+        "content-type": "application/json",
+        "Idempotency-Key": idempotencyKey,
+      },
+      body: payloadJson,
     });
+    clearTimeout(slowTimer);
+    settlePendingIdempotencyKey(idempotencySlot, { clear: true });
     const responseSummary = {
       ok: result.ok,
       kind: result.kind,
@@ -556,8 +649,14 @@ async function runOperatorExecute() {
       retrieval_audit: result.capability_receipt?.retrieval_audit || null,
       skills: result.capability_receipt?.skills || null,
     });
+    announceOperatorStatus(result.ok === false ? "Brief execution reported an error." : "Brief execution completed by server.");
     await loadContinuityRecords();
+    flashButtonDone(button, "Executed");
   } catch (error) {
+    clearTimeout(slowTimer);
+    settlePendingIdempotencyKey(idempotencySlot, { clear: !shouldKeepIdempotencyKeyOnError(error) });
+    resetButton(button);
+    announceOperatorStatus(`Brief execution failed: ${formatFetchError(error)}`);
     setPanel("console-trace", `${summaryCard({
       title: "Execution failed",
       tone: "danger",
@@ -856,10 +955,36 @@ async function runLocalReview() {
     return;
   }
 
+  if (button?.disabled) return;
+  const selectedOption = seatSelect.options[seatSelect.selectedIndex];
+  const reviewPayload = {
+    selection: {
+      seat_id: seatId,
+      model_id: selectedOption?.dataset?.model || "",
+      harness_id: "dizzy_json_review",
+    },
+    subject: subjectInput?.value || "advisory_review",
+    review_goal: goalInput?.value || "Advisory review of supplied evidence",
+    supplied_text: suppliedText,
+  };
+  const reviewPayloadJson = JSON.stringify(reviewPayload);
+  const reviewSlot = "local_review";
+  const idempotencyKey = acquirePendingIdempotencyKey(reviewSlot, reviewPayloadJson, "review", seatId);
   if (button) {
-    button.disabled = true;
-    button.setAttribute("aria-busy", "true");
+    if (typeof setButtonBusy === "function") {
+      setButtonBusy(button, "Reviewing...");
+    } else {
+      button.disabled = true;
+      button.setAttribute("aria-busy", "true");
+    }
   }
+  const slowTimer = typeof setTimeout === "function"
+    ? setTimeout(() => {
+      if (typeof announceOperatorStatus === "function") {
+        announceOperatorStatus(`Waiting for local model (${seatId}) advisory review response...`);
+      }
+    }, 400)
+    : null;
   status.textContent = "Running advisory review against supplied evidence...";
   if (summary) summary.textContent = "";
   if (findings) findings.innerHTML = "";
@@ -869,41 +994,51 @@ async function runLocalReview() {
   }
 
   try {
-    const selectedOption = seatSelect.options[seatSelect.selectedIndex];
     const response = await fetchJson("/api/operator/local-review", {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        selection: {
-          seat_id: seatId,
-          model_id: selectedOption?.dataset?.model || "",
-          harness_id: "dizzy_json_review",
-        },
-        subject: subjectInput?.value || "advisory_review",
-        review_goal: goalInput?.value || "Advisory review of supplied evidence",
-        supplied_text: suppliedText,
-      }),
+      headers: {
+        "Content-Type": "application/json",
+        "Idempotency-Key": idempotencyKey,
+      },
+      body: reviewPayloadJson,
     });
+    if (slowTimer !== null && typeof clearTimeout === "function") clearTimeout(slowTimer);
+    settlePendingIdempotencyKey(reviewSlot, { clear: true });
     status.textContent = response.status === "submitted"
       ? "Advisory review returned model findings."
       : `Review ${response.status || "completed"}: ${response.skipped_reason || response.error || "see receipt"}`;
+    if (typeof announceOperatorStatus === "function") announceOperatorStatus(status.textContent);
     if (summary) summary.textContent = response.summary || "No summary returned.";
     if (findings) findings.innerHTML = renderLocalReviewFindings(response.findings || []);
     if (receiptElem) {
       receiptElem.style.display = "block";
       receiptElem.innerHTML = renderLocalReviewReceipt(response.receipt || {});
     }
+    if (button) {
+      if (typeof flashButtonDone === "function") {
+        flashButtonDone(button, "Reviewed");
+      } else {
+        button.disabled = false;
+        button.removeAttribute("aria-busy");
+      }
+    }
   } catch (error) {
+    if (slowTimer !== null && typeof clearTimeout === "function") clearTimeout(slowTimer);
+    settlePendingIdempotencyKey(reviewSlot, { clear: !shouldKeepIdempotencyKeyOnError(error) });
+    if (button) {
+      if (typeof resetButton === "function") {
+        resetButton(button);
+      } else {
+        button.disabled = false;
+        button.removeAttribute("aria-busy");
+      }
+    }
     status.textContent = `Review blocked or unavailable: ${formatFetchError(error)}`;
+    if (typeof announceOperatorStatus === "function") announceOperatorStatus(status.textContent);
     const failureReceipt = error?.body?.receipt;
     if (receiptElem && failureReceipt && typeof failureReceipt === "object") {
       receiptElem.style.display = "block";
       receiptElem.innerHTML = renderLocalReviewReceipt(failureReceipt);
-    }
-  } finally {
-    if (button) {
-      button.disabled = false;
-      button.removeAttribute("aria-busy");
     }
   }
 }
@@ -1200,11 +1335,15 @@ function initChatSurface() {
     };
   }
 
-  function createBubbleHtml(role, text, time = "Just now", receipt = null) {
+  let chatMessageSeq = 0;
+
+  function createBubbleHtml(role, text, time = "Just now", receipt = null, attrs = {}) {
     const isUser = role === "user";
     const bubbleClass = isUser ? "user-bubble" : "assistant-bubble";
     const avatar = isUser ? "US" : "DZ";
     const speaker = isUser ? "Operator" : "Dizzy";
+    const idAttr = attrs?.id ? ` id="${escapeHtml(attrs.id)}"` : "";
+    const deliveryAttr = attrs?.deliveryState ? ` data-delivery-state="${escapeHtml(attrs.deliveryState)}"` : "";
     
     let formattedText = escapeHtml(text)
       .replace(/```([\s\S]*?)```/g, '<pre style="background: rgba(0,0,0,0.5); padding: 0.75rem; border-radius: 6px; overflow-x: auto; margin: 0.5rem 0; font-family: monospace; border: 1px solid rgba(255,255,255,0.1);">$1</pre>')
@@ -1240,7 +1379,7 @@ function initChatSurface() {
     }
 
     return `
-      <div class="chat-bubble ${bubbleClass}">
+      <div${idAttr}${deliveryAttr} class="chat-bubble ${bubbleClass}">
         <div class="chat-bubble-header">
           <span class="avatar-badge">${avatar}</span>
           <span class="speaker-name">${speaker}</span>
@@ -1318,6 +1457,7 @@ function initChatSurface() {
   }
 
   async function handleSend() {
+    if (chatSendBtn.disabled) return;
     const text = chatInputText.value.trim();
     if (!text) return;
     const outboundText = expandDashboardSlashCommand(text);
@@ -1330,13 +1470,18 @@ function initChatSurface() {
     chatSendBtn.disabled = true;
     chatSendBtn.setAttribute("aria-busy", "true");
 
-    const timeStr = new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
-
-    chatMessagesList.insertAdjacentHTML("beforeend", createBubbleHtml("user", text, timeStr));
-    saveMessageToHistory("user", text);
+    chatMessageSeq += 1;
+    const msgSeq = chatMessageSeq;
+    const nowStamp = Date.now();
+    const timeStr = new Date(nowStamp).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+    const pendingUserId = `user-msg-${nowStamp}-${msgSeq}`;
+    chatMessagesList.insertAdjacentHTML(
+      "beforeend",
+      createBubbleHtml("user", text, "Sending...", null, { id: pendingUserId, deliveryState: "pending" })
+    );
     scrollToBottom();
 
-    const typingId = "typing-" + Date.now();
+    const typingId = `typing-${nowStamp}-${msgSeq}`;
     chatMessagesList.insertAdjacentHTML("beforeend", `
       <div id="${typingId}" class="chat-bubble assistant-bubble" style="opacity: 0.85;">
         <div class="chat-bubble-header">
@@ -1377,6 +1522,14 @@ function initChatSurface() {
         return;
       }
 
+      const pendingUserElem = document.getElementById(pendingUserId);
+      if (pendingUserElem) {
+        pendingUserElem.dataset.deliveryState = "delivered";
+        const tsEl = pendingUserElem.querySelector(".bubble-timestamp");
+        if (tsEl) tsEl.textContent = timeStr;
+      }
+      saveMessageToHistory("user", text);
+
       const assistantText = response.text || (response.ok ? "Dispatch accepted; no response text was returned." : ("Dispatch issue: " + (response.error || "Unknown error")));
       const receipt = response.capability_receipt
         ? { ...response.capability_receipt, router_receipt: response.router_receipt || null }
@@ -1394,12 +1547,18 @@ function initChatSurface() {
         return;
       }
 
+      const pendingUserElem = document.getElementById(pendingUserId);
+      if (pendingUserElem) {
+        pendingUserElem.dataset.deliveryState = "undelivered";
+        const tsEl = pendingUserElem.querySelector(".bubble-timestamp");
+        if (tsEl) tsEl.textContent = "Not delivered";
+      }
+
       const isUnauthorized = err.status === 401 || err.code === "LOCAL_CONTROL_UNAUTHORIZED";
       const errorMsg = isUnauthorized
         ? "Session expired or unauthorized. Return to dashboard login with your operator token."
         : "Dispatch blocked or unavailable: " + formatFetchError(err);
       chatMessagesList.insertAdjacentHTML("beforeend", createBubbleHtml("assistant", errorMsg));
-      saveMessageToHistory("assistant", errorMsg);
       scrollToBottom();
     } finally {
       chatSendBtn.disabled = false;
@@ -2255,14 +2414,6 @@ async function loadOperatorInboxAndBudgets() {
   }
 }
 
-function buildClientIdempotencyKey(action, token) {
-  const tokenHint = String(token || "").replace(/[^A-Za-z0-9_-]/g, "").slice(-12) || "op";
-  const rand = typeof crypto !== "undefined" && typeof crypto.randomUUID === "function"
-    ? crypto.randomUUID().replace(/-/g, "").slice(0, 12)
-    : String(Date.now());
-  return `inbox_${String(action || "act")}_${tokenHint}_${rand}`.slice(0, 128);
-}
-
 async function resolveOperatorInboxAction(action, resumeToken, button, runId = "") {
   if (!resumeToken || button?.disabled) return;
   const busyLabels = {
@@ -2275,8 +2426,16 @@ async function resolveOperatorInboxAction(action, resumeToken, button, runId = "
     reject: "rejected and closed",
     resume: "resumed and acknowledged",
   };
-  const idempotencyKey = button?.dataset?.idempotencyKey || buildClientIdempotencyKey(action, resumeToken);
-  if (button) button.dataset.idempotencyKey = idempotencyKey;
+  const payload = {
+    action,
+    resume_token: resumeToken,
+    approver_id: "operator_dashboard",
+    actor_id: "operator_dashboard",
+  };
+  if (runId) payload.run_id = runId;
+  const payloadJson = JSON.stringify(payload);
+  const inboxSlot = `inbox:${action}:${resumeToken}`;
+  const idempotencyKey = acquirePendingIdempotencyKey(inboxSlot, payloadJson, action, resumeToken);
 
   setButtonBusy(button, busyLabels[action] || "Working...");
   // Honest async: if the server takes >400ms, announce pending rather than faking instant finality.
@@ -2285,28 +2444,21 @@ async function resolveOperatorInboxAction(action, resumeToken, button, runId = "
   }, 400);
 
   try {
-    const payload = {
-      action,
-      resume_token: resumeToken,
-      approver_id: "operator_dashboard",
-      actor_id: "operator_dashboard",
-    };
-    if (runId) payload.run_id = runId;
-
     await fetchJson("/api/operator/inbox/resolve", {
       method: "POST",
       headers: {
         "Content-Type": "application/json",
         "Idempotency-Key": idempotencyKey,
       },
-      body: JSON.stringify(payload),
+      body: payloadJson,
     });
     clearTimeout(slowTimer);
+    settlePendingIdempotencyKey(inboxSlot, { clear: true });
     announceOperatorStatus(`Checkpoint ${doneLabels[action] || "updated"} by server.`);
     await loadOperatorInboxAndBudgets();
   } catch (err) {
     clearTimeout(slowTimer);
-    if (button) delete button.dataset.idempotencyKey;
+    settlePendingIdempotencyKey(inboxSlot, { clear: !shouldKeepIdempotencyKeyOnError(err) });
     resetButton(button);
     announceOperatorStatus(`Inbox action failed: ${formatFetchError(err)}`);
   }
@@ -2377,10 +2529,7 @@ async function runAuditReplay(explicitCorrelationId = null, triggerBtn = null, o
     if (shouldScroll) {
       const replayPanel = resultsEl.closest(".console-panel") || resultsEl;
       if (typeof replayPanel.scrollIntoView === "function") {
-        const reducedMotion = Boolean(
-          window.matchMedia && window.matchMedia("(prefers-reduced-motion: reduce)").matches
-        );
-        replayPanel.scrollIntoView({ behavior: reducedMotion ? "auto" : "smooth", block: "start" });
+        replayPanel.scrollIntoView({ behavior: prefersReducedMotion() ? "auto" : "smooth", block: "start" });
       }
       if (input && typeof input.focus === "function") {
         try {
@@ -2446,17 +2595,31 @@ function initOperatorCenterControls() {
   const resetBudgetBtn = document.getElementById("btn-reset-budget");
   if (resetBudgetBtn) {
     resetBudgetBtn.addEventListener("click", async () => {
+      if (resetBudgetBtn.disabled) return;
+      const budgetSlot = "budget_reset";
+      const budgetPayloadJson = JSON.stringify({});
+      const idempotencyKey = acquirePendingIdempotencyKey(budgetSlot, budgetPayloadJson, "budget_reset", "guard");
       setButtonBusy(resetBudgetBtn, "Resetting...");
+      const slowTimer = setTimeout(() => {
+        announceOperatorStatus("Waiting for server confirmation on spending guard reset...");
+      }, 400);
       try {
         await fetchJson("/api/operator/budget-reset", {
           method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({}),
+          headers: {
+            "Content-Type": "application/json",
+            "Idempotency-Key": idempotencyKey,
+          },
+          body: budgetPayloadJson,
         });
+        clearTimeout(slowTimer);
+        settlePendingIdempotencyKey(budgetSlot, { clear: true });
         flashButtonDone(resetBudgetBtn, "Reset Verified");
         announceOperatorStatus("Spending guard reset verified.");
         await loadOperatorInboxAndBudgets();
       } catch (err) {
+        clearTimeout(slowTimer);
+        settlePendingIdempotencyKey(budgetSlot, { clear: !shouldKeepIdempotencyKeyOnError(err) });
         resetButton(resetBudgetBtn);
         announceOperatorStatus(`Budget reset failed: ${formatFetchError(err)}`);
       }

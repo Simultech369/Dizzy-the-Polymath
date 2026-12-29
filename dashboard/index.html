@@ -956,9 +956,14 @@
       *,
       *::before,
       *::after {
+        animation-duration: 0.01ms !important;
+        animation-iteration-count: 1 !important;
         transition-duration: 0.01ms !important;
         transition-delay: 0ms !important;
         scroll-behavior: auto !important;
+      }
+      .btn:active:not(:disabled) {
+        transform: none !important;
       }
     }
   </style>
@@ -1218,9 +1223,9 @@
             <thead>
               <tr>
                 <th>Path</th>
-                <th>Confidence</th>
-                <th>Decay</th>
-                <th>Final Score</th>
+                <th data-numeric class="numeric-col">Confidence</th>
+                <th data-numeric class="numeric-col">Decay</th>
+                <th data-numeric class="numeric-col">Final Score</th>
                 <th>Reasons</th>
               </tr>
             </thead>
@@ -1301,7 +1306,7 @@
                   <th>Key</th>
                   <th>Client</th>
                   <th>Service</th>
-                  <th>History</th>
+                  <th data-numeric class="numeric-col">History</th>
                   <th>Expiry</th>
                   <th>Actions</th>
                 </tr>

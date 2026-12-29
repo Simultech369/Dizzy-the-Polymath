@@ -203,6 +203,9 @@ async function runAudit() {
     "scripts/context_assembler_test.mjs",
     "lib/context_assembler.mjs",
     "lib/context_sources.mjs",
+    "lib/mutate_guard.mjs",
+    "scripts/mutate_guard_and_idempotency_test.mjs",
+    "scripts/memory_expiry_and_chunk_sieve_test.mjs",
     "scripts/circuit_breaker_test.mjs",
     "scripts/council_subcommittee_router_test.mjs",
     "scripts/backend_connection_rca.mjs",
@@ -470,6 +473,8 @@ async function runAudit() {
     { name: "Live A2A -> CouncilEngine -> HITL Replay Suite", script: "scripts/a2a_council_live_hitl_test.mjs" },
     { name: "Persistent A2A Replay-Nonce Window Suite", script: "scripts/a2a_replay_window_store_test.mjs" },
     { name: "Graceful Shutdown & Inbox Idempotency Suite", script: "scripts/shutdown_and_inbox_idempotency_test.mjs" },
+    { name: "Shared Mutate Guard & Route Idempotency Suite", script: "scripts/mutate_guard_and_idempotency_test.mjs" },
+    { name: "Zone Memory Expiry & Chunk-Grounded Sieve Suite", script: "scripts/memory_expiry_and_chunk_sieve_test.mjs" },
     { name: "Local Ollama Weight Integrity & Digest Pinning Suite", script: "scripts/ollama_weight_integrity_test.mjs" },
   ];
 

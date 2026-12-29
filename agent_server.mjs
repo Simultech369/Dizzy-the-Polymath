@@ -71,6 +71,14 @@ import {
   createSignedOutboundA2AReceipt,
   readSignedOutboundA2AReceipts,
 } from "./lib/a2a_council_live_bridge.mjs";
+import {
+  IdempotencyGuardStore,
+  PRIVILEGED_ESCALATION_KEYS,
+  canonicalStableJson,
+  createMutateFieldGuard,
+  prepareIdempotencyContext,
+  validateMutatePayload,
+} from "./lib/mutate_guard.mjs";
 
 export { pruneExpiredRateLimitBuckets };
 
@@ -528,12 +536,12 @@ function shortHash(value) {
   return sha256Hex(value).slice(0, 12);
 }
 
-function hasForbiddenLocalReviewInputKey(value) {
-  if (!value || typeof value !== "object") return false;
-  if (Array.isArray(value)) return value.some((item) => hasForbiddenLocalReviewInputKey(item));
+function hasForbiddenLocalReviewInputKey(value, depth = 0, maxDepth = 12) {
+  if (depth > maxDepth || !value || typeof value !== "object") return false;
+  if (Array.isArray(value)) return value.some((item) => hasForbiddenLocalReviewInputKey(item, depth + 1, maxDepth));
   for (const key of Object.keys(value)) {
     if (LOCAL_REVIEW_FORBIDDEN_INPUT_KEYS.has(key.toLowerCase())) return true;
-    if (hasForbiddenLocalReviewInputKey(value[key])) return true;
+    if (hasForbiddenLocalReviewInputKey(value[key], depth + 1, maxDepth)) return true;
   }
   return false;
 }
@@ -1094,6 +1102,27 @@ export async function createRuntime(opts = {}) {
   const unifiedAuditLedger = new UnifiedAuditLedger({
     ledgerPath: opts.auditLedgerPath || process.env.DIZZY_UNIFIED_AUDIT_LEDGER_PATH || "runtime/audit/unified_audit_ledger.jsonl",
   });
+  const routeIdempotencyStore = new IdempotencyGuardStore();
+  const auditMutateReject = (event) => {
+    unifiedAuditLedger.append({
+      surface: "security",
+      eventType: "MUTATE_PAYLOAD_REJECTED",
+      correlationId: `mutate_${String(event.route || "unknown").replace(/[^a-z0-9_-]+/gi, "_")}`,
+      status: "rejected",
+      summary: `Rejected mutate payload on ${event.route} (${event.code}: ${(event.rejected_fields || []).join(", ")})`,
+      receiptSha256: event.payload_sha256 || null,
+      metadata: {
+        route: event.route,
+        code: event.code,
+        rejected_fields: event.rejected_fields || [],
+      },
+    });
+  };
+  const fieldGuard = (route, config = {}) => createMutateFieldGuard({
+    route,
+    ...config,
+    onReject: auditMutateReject,
+  });
   const resolvedHitlLedgerDir = opts.hitlLedgerDir || process.env.DIZZY_HITL_LEDGER_DIR || "runtime/hitl";
   const hitlApprovalGateway = new HitlApprovalGateway({
     ledgerDir: resolvedHitlLedgerDir,
@@ -1310,7 +1339,7 @@ export async function createRuntime(opts = {}) {
         createDashboardSession,
         clearDashboardSession,
         requestBoundaryAuditGuard,
-        operatorExecute: runAgentExecute,
+        operatorExecute: (req, body) => runAgentExecute(req, body, { route: "/api/operator-execute" }),
       });
       if (dashboardRoutes && typeof dashboardRoutes.close === "function") {
         cleanupHooks.push(() => dashboardRoutes.close());
@@ -1464,6 +1493,7 @@ export async function createRuntime(opts = {}) {
   });
 
   app.post("/api/operator/local-review", operatorDashboardMutationAuthGuard, requestBoundaryAuditGuard, async (req, res, next) => {
+    let releaseIdempotency = null;
     try {
       const body = req.body && typeof req.body === "object" && !Array.isArray(req.body) ? req.body : {};
       if (hasForbiddenLocalReviewInputKey(body)) {
@@ -1472,6 +1502,64 @@ export async function createRuntime(opts = {}) {
           error: "Local review accepts supplied text only, not file path parameters.",
           code: "LOCAL_REVIEW_FILE_PATH_INPUT_REJECTED",
         });
+      }
+
+      const fieldCheck = validateMutatePayload(req.body, {
+        route: "/api/operator/local-review",
+        allowedFields: [
+          "selection",
+          "subject",
+          "review_goal",
+          "supplied_text",
+          "diff_text",
+          "correlation_id",
+          "idempotency_key",
+        ],
+      });
+      if (!fieldCheck.ok) {
+        auditMutateReject({
+          route: "/api/operator/local-review",
+          code: fieldCheck.code,
+          rejected_fields: fieldCheck.rejected_fields,
+          payload_sha256: sha256Hex(
+            fieldCheck.code === "PAYLOAD_MAX_DEPTH_EXCEEDED" && req?.rawBody
+              ? String(req.rawBody)
+              : canonicalStableJson(req.body ?? null, 12)
+          ),
+        });
+        return res.status(fieldCheck.status || 400).json({
+          ok: false,
+          code: fieldCheck.code,
+          error: fieldCheck.error,
+          rejected_fields: fieldCheck.rejected_fields,
+        });
+      }
+
+      const idem = prepareIdempotencyContext(req, {
+        route: "/api/operator/local-review",
+        fingerprintPayload: () => ({
+          selection: body.selection || {},
+          subject: normalizeFreeText(body.subject, 200) || "advisory_review",
+          review_goal: normalizeFreeText(body.review_goal, 600) || "Advisory review of supplied evidence",
+          supplied_text: String(body.supplied_text ?? body.diff_text ?? "").trim(),
+          correlation_id: typeof body.correlation_id === "string" ? body.correlation_id.trim() : "",
+        }),
+      });
+      if (!idem.ok) {
+        return res.status(idem.status || 400).json({ ok: false, code: idem.code, error: idem.error });
+      }
+      if (idem.present) {
+        const decision = routeIdempotencyStore.begin(idem);
+        if (decision.action === "replay") {
+          res.setHeader("Cache-Control", "no-store");
+          res.setHeader("Idempotency-Replayed", "true");
+          return res.status(decision.status).json({ ...decision.body, idempotent_replay: true });
+        }
+        if (decision.action === "conflict") {
+          if (decision.retryAfterSec) res.setHeader("Retry-After", String(decision.retryAfterSec));
+          return res.status(decision.status).json({ ok: false, code: decision.code, error: decision.error });
+        }
+        releaseIdempotency = decision.release;
       }
 
       const suppliedText = String(body.supplied_text ?? body.diff_text ?? "").trim();
@@ -1619,8 +1707,7 @@ export async function createRuntime(opts = {}) {
         : review?.status === "skipped"
           ? 200
           : 502;
-      res.setHeader("Cache-Control", "no-store");
-      return res.status(status).json({
+      const responseBody = {
         ok: review?.status === "submitted",
         status: review?.status || "unknown",
         authority: LOCAL_REVIEW_AUTHORITY,
@@ -1633,9 +1720,21 @@ export async function createRuntime(opts = {}) {
         target: review?.target || null,
         ...(review?.weight_integrity ? { weight_integrity: review.weight_integrity } : {}),
         receipt,
-      });
+      };
+      if (releaseIdempotency) {
+        releaseIdempotency({
+          shouldCache: status === 200 && review?.status === "submitted",
+          status,
+          body: responseBody,
+        });
+        releaseIdempotency = null;
+      }
+      res.setHeader("Cache-Control", "no-store");
+      return res.status(status).json(responseBody);
     } catch (error) {
       return next(error);
+    } finally {
+      if (releaseIdempotency) releaseIdempotency({ shouldCache: false });
     }
   });
 
@@ -2174,7 +2273,11 @@ export async function createRuntime(opts = {}) {
     });
   });
 
-  app.post("/api/operator/daemon-hygiene/prune", operatorDashboardMutationAuthGuard, async (req, res, next) => {
+  app.post(
+    "/api/operator/daemon-hygiene/prune",
+    operatorDashboardMutationAuthGuard,
+    fieldGuard("/api/operator/daemon-hygiene/prune", { allowedFields: ["force"] }),
+    async (req, res, next) => {
     try {
       const force = Boolean(req.body?.force);
       const receipt = await pruneOperationalResidue({ force });
@@ -2205,25 +2308,60 @@ export async function createRuntime(opts = {}) {
     res.json({ ok: true, inbox });
   });
 
-  app.post("/api/operator/a2a/dispatch-next", operatorDashboardMutationAuthGuard, (req, res) => {
-    try {
-      const recipientId = String(req.body?.recipient_id || "oss_council").trim() || "oss_council";
-      const result = dispatchNextA2AToCouncilHitl({
-        a2aMailboxQueue,
-        hitlApprovalGateway,
-        unifiedAuditLedger,
-        recipientId,
-      });
-      return res.json(result);
-    } catch (err) {
-      const status = err?.code === "COUNCIL_ENGINE_UNAVAILABLE" ? 503 : 400;
-      return res.status(status).json({
-        ok: false,
-        code: err?.code || "A2A_COUNCIL_DISPATCH_FAILED",
-        error: String(err?.message || "Failed to dispatch A2A task to CouncilEngine"),
-      });
+  app.post(
+    "/api/operator/a2a/dispatch-next",
+    operatorDashboardMutationAuthGuard,
+    fieldGuard("/api/operator/a2a/dispatch-next", { allowedFields: ["recipient_id", "idempotency_key"] }),
+    (req, res) => {
+      let releaseIdempotency = null;
+      try {
+        const recipientId = String(req.body?.recipient_id || "oss_council").trim() || "oss_council";
+        const idem = prepareIdempotencyContext(req, {
+          route: "/api/operator/a2a/dispatch-next",
+          fingerprintPayload: () => ({ recipient_id: recipientId }),
+        });
+        if (!idem.ok) {
+          return res.status(idem.status || 400).json({ ok: false, code: idem.code, error: idem.error });
+        }
+        if (idem.present) {
+          const decision = routeIdempotencyStore.begin(idem);
+          if (decision.action === "replay") {
+            res.setHeader("Idempotency-Replayed", "true");
+            return res.status(decision.status).json({ ...decision.body, idempotent_replay: true });
+          }
+          if (decision.action === "conflict") {
+            if (decision.retryAfterSec) res.setHeader("Retry-After", String(decision.retryAfterSec));
+            return res.status(decision.status).json({ ok: false, code: decision.code, error: decision.error });
+          }
+          releaseIdempotency = decision.release;
+        }
+        const result = dispatchNextA2AToCouncilHitl({
+          a2aMailboxQueue,
+          hitlApprovalGateway,
+          unifiedAuditLedger,
+          recipientId,
+        });
+        if (releaseIdempotency) {
+          releaseIdempotency({
+            shouldCache: Boolean(result?.dispatched || result?.deduplicated),
+            status: 200,
+            body: result,
+          });
+          releaseIdempotency = null;
+        }
+        return res.json(result);
+      } catch (err) {
+        const status = err?.code === "COUNCIL_ENGINE_UNAVAILABLE" ? 503 : 400;
+        return res.status(status).json({
+          ok: false,
+          code: err?.code || "A2A_COUNCIL_DISPATCH_FAILED",
+          error: String(err?.message || "Failed to dispatch A2A task to CouncilEngine"),
+        });
+      } finally {
+        if (releaseIdempotency) releaseIdempotency({ shouldCache: false });
+      }
     }
-  });
+  );
 
   app.get("/api/operator/a2a/receipts", operatorDashboardReadAuthGuard, (req, res) => {
     res.setHeader("Cache-Control", "no-store");
@@ -2243,80 +2381,97 @@ export async function createRuntime(opts = {}) {
     });
   });
 
-  const inboxResolveIdempotency = new Map();
-  const INBOX_IDEMPOTENCY_TTL_MS = 15 * 60 * 1000;
-  const INBOX_IDEMPOTENCY_MAX_ENTRIES = 500;
-
-  function pruneInboxResolveIdempotency(nowMs = Date.now()) {
-    for (const [k, entry] of inboxResolveIdempotency.entries()) {
-      if (nowMs - entry.storedAt > INBOX_IDEMPOTENCY_TTL_MS) {
-        inboxResolveIdempotency.delete(k);
-      }
-    }
-    while (inboxResolveIdempotency.size > INBOX_IDEMPOTENCY_MAX_ENTRIES) {
-      const oldestKey = inboxResolveIdempotency.keys().next().value;
-      if (oldestKey === undefined) break;
-      inboxResolveIdempotency.delete(oldestKey);
-    }
-  }
-
-  app.post("/api/operator/inbox/resolve", operatorDashboardMutationAuthGuard, (req, res) => {
-    try {
-      const rawIdempotencyKey = req.header("idempotency-key");
-      let idempotencyCacheKey = null;
-      let requestFingerprint = null;
-      if (rawIdempotencyKey !== undefined) {
-        const trimmedKey = String(rawIdempotencyKey).trim();
-        if (!trimmedKey || trimmedKey.length > 128 || !/^[!-~]{1,128}$/.test(trimmedKey)) {
-          return res.status(400).json({
+  app.post(
+    "/api/operator/inbox/resolve",
+    operatorDashboardMutationAuthGuard,
+    fieldGuard("/api/operator/inbox/resolve", {
+      allowedFields: [
+        "action",
+        "resume_token",
+        "run_id",
+        "action_type",
+        "action_payload",
+        "context",
+        "question_id",
+        "answer",
+        "approver_id",
+        "actor_id",
+        "reason",
+        "idempotency_key",
+      ],
+      forbiddenNested: {
+        context: [
+          ...PRIVILEGED_ESCALATION_KEYS,
+          "a2a_message_id",
+          "a2a_lease_token",
+          "a2a_sender_id",
+          "a2a_recipient_id",
+          "sender_id",
+          "recipient_id",
+          "run_id",
+          "sanitization_status",
+          "sanitization_receipt_sha256",
+        ],
+        action_payload: [...PRIVILEGED_ESCALATION_KEYS],
+      },
+    }),
+    (req, res) => {
+      let releaseIdempotency = null;
+      try {
+        const idem = prepareIdempotencyContext(req, {
+          route: "/api/operator/inbox/resolve",
+          fingerprintPayload: () => ({
+            action: String(req.body?.action || "").trim().toLowerCase(),
+            resume_token: String(req.body?.resume_token || ""),
+            run_id: req.body?.run_id ?? null,
+            action_type: req.body?.action_type ?? null,
+            action_payload: req.body?.action_payload ?? null,
+            context: req.body?.context ?? null,
+            question_id: req.body?.question_id ?? null,
+            answer: req.body?.answer ?? null,
+            approver_id: req.body?.approver_id ?? null,
+            actor_id: req.body?.actor_id ?? null,
+            reason: req.body?.reason ?? null,
+          }),
+        });
+        if (!idem.ok) {
+          return res.status(idem.status || 400).json({
             ok: false,
-            code: "INVALID_IDEMPOTENCY_KEY",
-            error: "Invalid Idempotency-Key header format",
+            code: idem.code,
+            error: idem.error,
           });
         }
-        pruneInboxResolveIdempotency();
-        idempotencyCacheKey = `route:/api/operator/inbox/resolve|key:${trimmedKey}`;
-        requestFingerprint = sha256Hex(JSON.stringify({
-          action: String(req.body?.action || "").trim().toLowerCase(),
-          resume_token: String(req.body?.resume_token || ""),
-          run_id: req.body?.run_id ?? null,
-          action_type: req.body?.action_type ?? null,
-          action_payload: req.body?.action_payload ?? null,
-          context: req.body?.context ?? null,
-          question_id: req.body?.question_id ?? null,
-          answer: req.body?.answer ?? null,
-          approver_id: req.body?.approver_id ?? null,
-          actor_id: req.body?.actor_id ?? null,
-          reason: req.body?.reason ?? null,
-        }));
-        const cached = inboxResolveIdempotency.get(idempotencyCacheKey);
-        if (cached) {
-          if (cached.fingerprint !== requestFingerprint) {
-            return res.status(409).json({
-              ok: false,
-              code: "IDEMPOTENCY_KEY_CONFLICT",
-              error: "Idempotency-Key was already used with a different request payload.",
+        if (idem.present) {
+          const decision = routeIdempotencyStore.begin(idem);
+          if (decision.action === "replay") {
+            res.setHeader("Idempotency-Replayed", "true");
+            return res.status(decision.status).json({
+              ...decision.body,
+              idempotent_replay: true,
             });
           }
-          res.setHeader("Idempotency-Replayed", "true");
-          return res.status(cached.status).json({
-            ...cached.body,
-            idempotent_replay: true,
-          });
+          if (decision.action === "conflict") {
+            if (decision.retryAfterSec) res.setHeader("Retry-After", String(decision.retryAfterSec));
+            return res.status(decision.status).json({
+              ok: false,
+              code: decision.code,
+              error: decision.error,
+            });
+          }
+          releaseIdempotency = decision.release;
         }
-      }
 
-      const sendIdempotentJson = (status, body) => {
-        if (idempotencyCacheKey && status >= 200 && status < 300) {
-          inboxResolveIdempotency.set(idempotencyCacheKey, {
-            fingerprint: requestFingerprint,
-            status,
-            body,
-            storedAt: Date.now(),
-          });
-        }
-        return res.status(status).json(body);
-      };
+        const sendIdempotentJson = (status, body) => {
+          if (releaseIdempotency) {
+            releaseIdempotency({
+              shouldCache: status >= 200 && status < 300,
+              status,
+              body,
+            });
+            releaseIdempotency = null;
+          }
+          return res.status(status).json(body);
+        };
 
       const action = String(req.body?.action || "").trim().toLowerCase();
       if (action === "request_approval") {
@@ -2435,6 +2590,52 @@ export async function createRuntime(opts = {}) {
         });
       }
 
+      if (action === "cancel") {
+        const cancelled = hitlApprovalGateway.cancelRun({
+          runId: req.body?.run_id || null,
+          resumeToken: req.body?.resume_token || null,
+          actorId: String(req.body?.actor_id || req.body?.approver_id || "operator_dashboard"),
+          reason: req.body?.reason || "Cancelled by operator",
+        });
+        unifiedAuditLedger.append({
+          surface: "hitl_approval",
+          eventType: "CHECKPOINT_CANCELLED",
+          correlationId: cancelled.run_id || cancelled.checkpoint_id,
+          workflowState: cancelled.workflow_state,
+          status: "cancelled",
+          summary: `Operator cancelled checkpoint '${cancelled.checkpoint_id || cancelled.run_id}'`,
+          receiptSha256: cancelled.audit_entry_hash || null,
+        });
+        const a2aAck = acknowledgeLinkedA2ALease({
+          runId: cancelled.run_id || req.body?.run_id || null,
+          outcome: "CANCELLED_BY_OPERATOR",
+          hitlApprovalGateway,
+          a2aMailboxQueue,
+          unifiedAuditLedger,
+        });
+        const outboundA2AReceipt = createSignedOutboundA2AReceipt({
+          runId: cancelled.run_id || req.body?.run_id || null,
+          outcome: "CANCELLED_BY_OPERATOR",
+          checkpointId: cancelled.checkpoint_id,
+          workflowState: cancelled.workflow_state,
+          actorId: String(req.body?.actor_id || req.body?.approver_id || "operator_dashboard"),
+          reason: req.body?.reason || "Cancelled by operator",
+          resolutionReceiptSha256: cancelled.audit_entry_hash || null,
+          hitlApprovalGateway,
+          a2aMailboxQueue,
+          unifiedAuditLedger,
+          ed25519PrivateKey: a2aOutboundEd25519PrivateKey,
+          signerKeyId: a2aOutboundSignerKeyId,
+          outboxPath: a2aOutboundReceiptsPath,
+        });
+        return sendIdempotentJson(200, {
+          ok: true,
+          result: cancelled,
+          ...(a2aAck ? { a2a_ack: a2aAck } : {}),
+          ...(outboundA2AReceipt ? { outbound_a2a_receipt: outboundA2AReceipt } : {}),
+        });
+      }
+
       if (action === "answer_question") {
         const answered = operatorInbox.answerQuestion({
           questionId: req.body?.question_id,
@@ -2447,7 +2648,7 @@ export async function createRuntime(opts = {}) {
       return res.status(400).json({
         ok: false,
         code: "INVALID_INBOX_ACTION",
-        error: "Unsupported inbox action. Expected approve, reject, resume, request_approval, or answer_question.",
+        error: "Unsupported inbox action. Expected approve, reject, resume, cancel, request_approval, or answer_question.",
       });
     } catch (err) {
       const status = err?.code === "ILLEGAL_STATE_TRANSITION" ? 409 : 400;
@@ -2456,6 +2657,8 @@ export async function createRuntime(opts = {}) {
         code: err?.code || "INBOX_RESOLUTION_FAILED",
         error: String(err?.message || "Failed to resolve inbox item"),
       });
+    } finally {
+      if (releaseIdempotency) releaseIdempotency({ shouldCache: false });
     }
   });
 
@@ -2474,24 +2677,60 @@ export async function createRuntime(opts = {}) {
     res.json({ ok: true, budget: costKillSwitch.getBudgetTelemetry({ sessionId }) });
   });
 
-  app.post("/api/operator/budget-reset", operatorDashboardMutationAuthGuard, (req, res) => {
-    try {
-      const receipt = costKillSwitch.reset({
-        authorizationKey: authToken && authToken.length >= 16 ? authToken : "local_loopback_operator_auth_key",
-        sessionId: req.body?.session_id || null,
-      });
-      unifiedAuditLedger.append({
-        surface: "cost_guard",
-        eventType: "COST_KILL_SWITCH_RESET",
-        status: "reset",
-        summary: "Operator reset Cost Kill-Switch",
-        receiptSha256: receipt.receipt_sha256,
-      });
-      res.json({ ok: true, receipt });
-    } catch (err) {
-      res.status(400).json({ ok: false, error: String(err?.message || "Failed to reset budget guard") });
+  app.post(
+    "/api/operator/budget-reset",
+    operatorDashboardMutationAuthGuard,
+    fieldGuard("/api/operator/budget-reset", { allowedFields: ["session_id", "reason", "idempotency_key"] }),
+    (req, res) => {
+      let releaseIdempotency = null;
+      try {
+        const sessionId = req.body?.session_id || null;
+        const idem = prepareIdempotencyContext(req, {
+          route: "/api/operator/budget-reset",
+          fingerprintPayload: () => ({
+            session_id: sessionId,
+            reason: req.body?.reason ?? null,
+          }),
+        });
+        if (!idem.ok) {
+          return res.status(idem.status || 400).json({ ok: false, code: idem.code, error: idem.error });
+        }
+        if (idem.present) {
+          const decision = routeIdempotencyStore.begin(idem);
+          if (decision.action === "replay") {
+            res.setHeader("Idempotency-Replayed", "true");
+            return res.status(decision.status).json({ ...decision.body, idempotent_replay: true });
+          }
+          if (decision.action === "conflict") {
+            if (decision.retryAfterSec) res.setHeader("Retry-After", String(decision.retryAfterSec));
+            return res.status(decision.status).json({ ok: false, code: decision.code, error: decision.error });
+          }
+          releaseIdempotency = decision.release;
+        }
+        const receipt = costKillSwitch.reset({
+          authorizationKey: authToken && authToken.length >= 16 ? authToken : "local_loopback_operator_auth_key",
+          sessionId,
+        });
+        unifiedAuditLedger.append({
+          surface: "cost_guard",
+          eventType: "COST_KILL_SWITCH_RESET",
+          status: "reset",
+          summary: "Operator reset Cost Kill-Switch",
+          receiptSha256: receipt.receipt_sha256,
+        });
+        const responseBody = { ok: true, receipt };
+        if (releaseIdempotency) {
+          releaseIdempotency({ shouldCache: true, status: 200, body: responseBody });
+          releaseIdempotency = null;
+        }
+        res.json(responseBody);
+      } catch (err) {
+        res.status(400).json({ ok: false, error: String(err?.message || "Failed to reset budget guard") });
+      } finally {
+        if (releaseIdempotency) releaseIdempotency({ shouldCache: false });
+      }
     }
-  });
+  );
 
   // Task / Thread Subscriptions & Structured External Event Triggers
   app.get("/api/operator/subscriptions", operatorDashboardReadAuthGuard, (_req, res) => {
@@ -2499,7 +2738,14 @@ export async function createRuntime(opts = {}) {
     res.json({ ok: true, subscriptions: eventTriggerRouter.listSubscriptions() });
   });
 
-  app.post("/api/operator/subscriptions", operatorDashboardMutationAuthGuard, (req, res) => {
+  app.post(
+    "/api/operator/subscriptions",
+    operatorDashboardMutationAuthGuard,
+    fieldGuard("/api/operator/subscriptions", {
+      allowedFields: ["task_id", "thread_id", "worker_id", "trust_zone", "allowed_sources", "ttl_ms"],
+      allowTrustZone: true,
+    }),
+    (req, res) => {
     try {
       const sub = eventTriggerRouter.subscribeTask({
         taskId: req.body?.task_id,
@@ -2537,7 +2783,13 @@ export async function createRuntime(opts = {}) {
   });
 
   // Watchdog Progress & Seat Health Check
-  app.post("/api/operator/watchdog-check", operatorDashboardMutationAuthGuard, (req, res) => {
+  app.post(
+    "/api/operator/watchdog-check",
+    operatorDashboardMutationAuthGuard,
+    fieldGuard("/api/operator/watchdog-check", {
+      allowedFields: ["seat_health", "tool", "args", "state_delta", "summary"],
+    }),
+    (req, res) => {
     const seatHealth = req.body?.seat_health;
     if (seatHealth && typeof seatHealth === "object" && seatHealth.healthy === false) {
       const seatId = normalizeIdentifier(seatHealth.seat_id || "unknown_seat", "unknown_seat");
@@ -2635,7 +2887,37 @@ export async function createRuntime(opts = {}) {
   });
 
   // Single dispatch path (Telegram/model wiring can call this later).
-  app.post("/dispatch/incoming", operatorDashboardChatAuthGuard, requestBoundaryAuditGuard, async (req, res, next) => {
+  app.post(
+    "/dispatch/incoming",
+    operatorDashboardChatAuthGuard,
+    requestBoundaryAuditGuard,
+    fieldGuard("/dispatch/incoming", {
+      allowedFields: [
+        "channel",
+        "from",
+        "text",
+        "meta",
+        "selection",
+        "model_selection",
+        "provenance_requested",
+        "provenance_enabled",
+        "request_mode",
+        "citations",
+        "runtime_context",
+      ],
+      forbiddenNested: {
+        runtime_context: [
+          ...PRIVILEGED_ESCALATION_KEYS,
+          "trusted_local",
+          "continuity_mode",
+          "data_boundary",
+          "skills",
+          "boundary_crossing",
+        ],
+        meta: [...PRIVILEGED_ESCALATION_KEYS],
+      },
+    }),
+    async (req, res, next) => {
     try {
       const rawIdempotencyKey = req.header("idempotency-key");
       let idempotencyKey = undefined;
@@ -2783,7 +3065,41 @@ export async function createRuntime(opts = {}) {
     return receipt;
   }
 
-  async function runAgentExecute(req, body = req.body ?? {}, { signal } = {}) {
+  async function runAgentExecute(req, body = req.body ?? {}, { signal, route = "/agent/execute" } = {}) {
+    const canonicalRoute = String(route || "/agent/execute");
+    const fieldCheck = validateMutatePayload(body, {
+      route: canonicalRoute,
+      allowedFields: [
+        "brief",
+        "continuity_mode",
+        "client_id",
+        "service_id",
+        "conversation_key",
+        "idempotency_key",
+      ],
+    });
+    if (!fieldCheck.ok) {
+      auditMutateReject({
+        route: canonicalRoute,
+        code: fieldCheck.code,
+        rejected_fields: fieldCheck.rejected_fields,
+        payload_sha256: sha256Hex(
+          fieldCheck.code === "PAYLOAD_MAX_DEPTH_EXCEEDED" && req?.rawBody
+            ? String(req.rawBody)
+            : canonicalStableJson(body ?? null, 12)
+        ),
+      });
+      return {
+        status: fieldCheck.status || 400,
+        body: {
+          ok: false,
+          code: fieldCheck.code,
+          error: fieldCheck.error,
+          rejected_fields: fieldCheck.rejected_fields,
+        },
+      };
+    }
+
     const { brief } = body ?? {};
     let client_id = body?.client_id;
     let service_id = body?.service_id;
@@ -2811,63 +3127,96 @@ export async function createRuntime(opts = {}) {
       continuity_mode: continuityAllowed ? "client" : "ephemeral",
       conversation_key: conversationKey,
     };
-    const rawIdempotencyKey = req.header("idempotency-key");
-    let idempotencyKey = undefined;
-    if (rawIdempotencyKey !== undefined) {
-      const trimmed = rawIdempotencyKey.trim();
-      if (!trimmed || trimmed.length > 128 || !/^[!-~]{1,128}$/.test(trimmed)) {
-        return { status: 400, body: { ok: false, error: "Invalid Idempotency-Key header format" } };
-      }
-      const clientId = client_id ? client_id : "anon";
-      const serviceId = service_id ? service_id : "none";
-      idempotencyKey = `route:/agent/execute|client:${clientId}|service:${serviceId}|key:${trimmed}`;
-    }
 
-    scheduleClientContinuityPrune();
-    const message = buildIncomingMessage(
-      { text: brief, meta: { service_id, client_id } },
-      req,
-      {
-        channel: "execute",
-        from: client_id ? `client:${normalizeIdentifier(client_id, "anon")}` : null,
-        runtime_context: runtimeContext,
+    const clientIdScope = client_id ? client_id : "anon";
+    const serviceIdScope = service_id ? service_id : "none";
+    const idem = prepareIdempotencyContext(req, {
+      route: canonicalRoute,
+      scope: {
+        has_client_id: client_id !== undefined && client_id !== null && String(client_id) !== "",
+        client_id: client_id ?? null,
+        has_service_id: service_id !== undefined && service_id !== null && String(service_id) !== "",
+        service_id: service_id ?? null,
       },
-    );
-    const capabilities = getTrustZoneCapabilities(message, "paid_public");
-    const beforeConversationRows = capabilities.retention_scope !== "ephemeral"
-      ? countJsonlRows(conversationPathForKey(conversationKey))
-      : 0;
-    const out = await handleIncomingMessage({
-      message,
-      enqueue: ({ tool, payload, effect, notify }) =>
-        enqueueTool({ tool, payload, effect, notify, idempotencyKey }),
-      signal,
+      fingerprintPayload: () => ({
+        brief: String(brief ?? ""),
+        continuity_mode: continuityAllowed ? "client" : "ephemeral",
+        client_id: client_id ?? null,
+        service_id: service_id ?? null,
+        conversation_key: body?.conversation_key ?? null,
+      }),
     });
-    const capabilityReceipt = out?.capability_receipt || buildCapabilityReceipt(message);
-    const routerReceipt = buildRouterReceipt(req, capabilities, out?.execution_metadata);
-
-    if (capabilities.retention_scope !== "ephemeral") {
-      persistMissingExecuteTranscript({ conversationKey, beforeRows: beforeConversationRows, brief, out });
-      durableAppendJsonl(executionHistoryPath(), {
-        t: new Date().toISOString(),
-        route: "/agent/execute",
-        trust_zone: "paid_public",
-        service_id: service_id == null ? null : normalizeIdentifier(service_id, "service"),
-        client_id: client_id == null ? null : normalizeIdentifier(client_id, "client"),
-        continuity_mode: capabilities.continuity_mode === "client" ? "client" : "ephemeral",
-        retention_scope: capabilities.retention_scope,
-        repo_retrieval_allowed: capabilities.repo_retrieval_allowed,
-        durable_memory_allowed: capabilities.durable_memory_allowed,
-        capability_receipt: capabilityReceipt,
-        router_receipt: routerReceipt,
-        conversation_key: conversationKey,
-        result_kind: out?.kind || "",
-      });
+    if (!idem.ok) {
+      return { status: idem.status || 400, body: { ok: false, code: idem.code, error: idem.error } };
     }
 
-    return {
-      status: 200,
-      body: {
+    let idempotencyKey = undefined;
+    let releaseIdempotency = null;
+    if (idem.present) {
+      idempotencyKey = `route:${canonicalRoute}|client:${clientIdScope}|service:${serviceIdScope}|key:${idem.key}`;
+      const decision = routeIdempotencyStore.begin(idem);
+      if (decision.action === "replay") {
+        return {
+          status: decision.status,
+          headers: { "Idempotency-Replayed": "true" },
+          body: { ...decision.body, idempotent_replay: true },
+        };
+      }
+      if (decision.action === "conflict") {
+        return {
+          status: decision.status,
+          ...(decision.retryAfterSec ? { headers: { "Retry-After": String(decision.retryAfterSec) } } : {}),
+          body: { ok: false, code: decision.code, error: decision.error },
+        };
+      }
+      releaseIdempotency = decision.release;
+    }
+
+    try {
+      scheduleClientContinuityPrune();
+      const message = buildIncomingMessage(
+        { text: brief, meta: { service_id, client_id } },
+        req,
+        {
+          channel: "execute",
+          from: client_id ? `client:${normalizeIdentifier(client_id, "anon")}` : null,
+          runtime_context: runtimeContext,
+        },
+      );
+      const capabilities = getTrustZoneCapabilities(message, "paid_public");
+      const beforeConversationRows = capabilities.retention_scope !== "ephemeral"
+        ? countJsonlRows(conversationPathForKey(conversationKey))
+        : 0;
+      const out = await handleIncomingMessage({
+        message,
+        enqueue: ({ tool, payload, effect, notify }) =>
+          enqueueTool({ tool, payload, effect, notify, idempotencyKey }),
+        signal,
+      });
+      const capabilityReceipt = out?.capability_receipt || buildCapabilityReceipt(message);
+      const routerReceipt = buildRouterReceipt(req, capabilities, out?.execution_metadata);
+
+      if (!signal?.aborted && capabilities.retention_scope !== "ephemeral") {
+        persistMissingExecuteTranscript({ conversationKey, beforeRows: beforeConversationRows, brief, out });
+        durableAppendJsonl(executionHistoryPath(), {
+          t: new Date().toISOString(),
+          route: "/agent/execute",
+          surface_route: canonicalRoute,
+          trust_zone: "paid_public",
+          service_id: service_id == null ? null : normalizeIdentifier(service_id, "service"),
+          client_id: client_id == null ? null : normalizeIdentifier(client_id, "client"),
+          continuity_mode: capabilities.continuity_mode === "client" ? "client" : "ephemeral",
+          retention_scope: capabilities.retention_scope,
+          repo_retrieval_allowed: capabilities.repo_retrieval_allowed,
+          durable_memory_allowed: capabilities.durable_memory_allowed,
+          capability_receipt: capabilityReceipt,
+          router_receipt: routerReceipt,
+          conversation_key: conversationKey,
+          result_kind: out?.kind || "",
+        });
+      }
+
+      const responseBody = {
         ok: true,
         service_id: service_id ?? null,
         continuity_mode: capabilities.continuity_mode === "client" ? "client" : "ephemeral",
@@ -2879,14 +3228,33 @@ export async function createRuntime(opts = {}) {
         router_receipt: routerReceipt,
         conversation_key: conversationKey,
         ...out,
-      },
-    };
+      };
+      if (releaseIdempotency) {
+        releaseIdempotency({
+          shouldCache: !signal?.aborted && responseBody.ok !== false,
+          status: 200,
+          body: responseBody,
+        });
+        releaseIdempotency = null;
+      }
+      return {
+        status: 200,
+        body: responseBody,
+      };
+    } finally {
+      if (releaseIdempotency) releaseIdempotency({ shouldCache: false });
+    }
   }
 
   // POST /agent/execute delegates to dispatch for now.
   app.post("/agent/execute", operatorControlAuthGuard, requestBoundaryAuditGuard, async (req, res, next) => {
     try {
-      const result = await runAgentExecute(req);
+      const result = await runAgentExecute(req, req.body ?? {}, { route: "/agent/execute" });
+      if (result.headers && typeof result.headers === "object") {
+        for (const [k, v] of Object.entries(result.headers)) {
+          res.setHeader(k, v);
+        }
+      }
       return res.status(result.status).json(result.body);
     } catch (e) {
       return next(e);
@@ -2901,6 +3269,7 @@ export async function createRuntime(opts = {}) {
     const startedAtMs = Date.now();
     const controller = new AbortController();
     const latencyTracker = new StreamingLatencyTracker({
+      streamId,
       stallThresholdMs: streamStallThresholdMs,
       stallAbortMs: streamStallAbortMs,
     });
@@ -2909,8 +3278,19 @@ export async function createRuntime(opts = {}) {
     let framesWritten = 0;
     let bytesWritten = 0;
     let backpressureCount = 0;
-    let terminalState = "open";
     let disconnectPersisted = false;
+
+    const transitionStreamAbort = (reason, nowMs = Date.now()) => {
+      if (!latencyTracker.stateMachine.isTerminal()) {
+        latencyTracker.abort(reason, nowMs);
+      }
+    };
+
+    const transitionStreamComplete = (nowMs = Date.now(), reason = "result_emitted") => {
+      if (!latencyTracker.stateMachine.isTerminal()) {
+        latencyTracker.complete(nowMs, reason);
+      }
+    };
 
     const persistStreamReceipt = (receipt) => {
       if (!streamReceiptPath) return false;
@@ -2969,7 +3349,7 @@ export async function createRuntime(opts = {}) {
     };
 
     const writeEvent = async (event, data, { eventId, retry, maxFrameBytes } = {}) => {
-      if (controller.signal.aborted || res.writableEnded || terminalState !== "open") {
+      if (controller.signal.aborted || res.writableEnded || latencyTracker.stateMachine.isTerminal()) {
         return { ok: false, status: "aborted", bytes: 0 };
       }
       const id = eventId || reserveEventId();
@@ -2978,7 +3358,7 @@ export async function createRuntime(opts = {}) {
       const nowMs = Date.now();
       const latencyStatus = latencyTracker.recordFrame(nowMs);
       if (!latencyStatus.ok) {
-        terminalState = "failed";
+        transitionStreamAbort(latencyStatus.reason || "stream_stall_timeout", nowMs);
         const failureEventId = reserveEventId();
         persistStreamReceipt(makeReceipt({
           eventId: failureEventId,
@@ -3024,20 +3404,22 @@ export async function createRuntime(opts = {}) {
     };
 
     const persistDisconnectReceipt = (reason) => {
-      if (disconnectPersisted || terminalState !== "open") return;
+      if (disconnectPersisted || latencyTracker.stateMachine.isTerminal()) return;
       disconnectPersisted = true;
+      const nowMs = Date.now();
+      transitionStreamAbort(reason, nowMs);
       const eventId = reserveEventId();
       persistStreamReceipt(makeReceipt({
         eventId,
         eventType: "client_disconnect",
         status: "client_aborted",
         reason,
-        completedAtMs: Date.now(),
+        completedAtMs: nowMs,
       }));
     };
 
     const abortStream = (reason) => {
-      if (terminalState !== "open" || res.writableEnded) return;
+      if (latencyTracker.stateMachine.isTerminal() || res.writableEnded) return;
       persistDisconnectReceipt(reason);
       controller.abort(reason);
     };
@@ -3055,14 +3437,17 @@ export async function createRuntime(opts = {}) {
         reason: "request_accepted",
       });
       if (!started.result.ok) {
-        terminalState = started.result.status === "frame_too_large" ? "failed" : "aborted";
+        transitionStreamAbort(started.result.status === "frame_too_large" ? "frame_too_large" : "stream_start_aborted");
         if (!res.writableEnded) res.end();
         return;
       }
 
-      const result = await runAgentExecute(req, req.body ?? {}, { signal: controller.signal });
+      const result = await runAgentExecute(req, req.body ?? {}, {
+        signal: controller.signal,
+        route: "/agent/execute/stream",
+      });
       if (controller.signal.aborted || res.writableEnded) {
-        terminalState = "aborted";
+        transitionStreamAbort("request_aborted");
         return;
       }
 
@@ -3072,7 +3457,10 @@ export async function createRuntime(opts = {}) {
         body: result.body,
       }, { maxFrameBytes: streamMaxResultFrameBytes });
       if (!resultWrite.ok) {
-        terminalState = resultWrite.status === "frame_too_large" ? "failed" : "aborted";
+        if (resultWrite.status === "stream_stall_timeout" || disconnectPersisted || latencyTracker.stateMachine.isTerminal()) {
+          if (!res.writableEnded) res.end();
+          return;
+        }
         const failureMap = {
           frame_too_large: ["failed", "result_frame_too_large", "FRAME_TOO_LARGE"],
           drain_timeout: ["failed", "stream_drain_timeout", "STREAM_DRAIN_TIMEOUT"],
@@ -3081,6 +3469,8 @@ export async function createRuntime(opts = {}) {
           aborted: ["client_aborted", "frame_write_aborted", "STREAM_WRITE_ABORTED"],
         };
         const [failureStatus, reason, errorCode] = failureMap[resultWrite.status] || ["failed", "stream_execution_failed", "STREAM_EXECUTION_FAILED"];
+        const failureNowMs = Date.now();
+        transitionStreamAbort(reason, failureNowMs);
         const failureEventId = reserveEventId();
         persistStreamReceipt(makeReceipt({
           eventId: failureEventId,
@@ -3088,25 +3478,46 @@ export async function createRuntime(opts = {}) {
           status: failureStatus,
           reason,
           errorCode,
-          completedAtMs: Date.now(),
+          completedAtMs: failureNowMs,
         }));
         if (!res.writableEnded) res.end();
         return;
       }
 
       const completedAtMs = Date.now();
-      await writeReceiptEvent({
+      const completeStatus = result.status >= 400 ? "failed" : "completed";
+      const completeReason = result.status >= 400 ? "agent_execute_rejected" : "result_emitted";
+      const completeEventId = reserveEventId();
+      const completeReceipt = makeReceipt({
+        eventId: completeEventId,
         eventType: "stream_complete",
-        status: result.status >= 400 ? "failed" : "completed",
-        reason: result.status >= 400 ? "agent_execute_rejected" : "result_emitted",
+        status: completeStatus,
+        reason: completeReason,
         completedAtMs,
       });
-      terminalState = "completed";
+      const completeWrite = await writeEvent("stream_receipt", { receipt: completeReceipt }, {
+        eventId: completeEventId,
+      });
+      if (completeWrite.ok) {
+        transitionStreamComplete(completedAtMs, completeReason);
+        persistStreamReceipt(completeReceipt);
+      } else if (!disconnectPersisted && !latencyTracker.stateMachine.isTerminal()) {
+        transitionStreamAbort(completeWrite.status || "stream_complete_write_failed", Date.now());
+        persistStreamReceipt(makeReceipt({
+          eventId: reserveEventId(),
+          eventType: "stream_partial_failure",
+          status: "failed",
+          reason: completeWrite.status || "stream_complete_write_failed",
+          errorCode: "STREAM_COMPLETE_WRITE_FAILED",
+          completedAtMs: Date.now(),
+        }));
+      }
       if (!res.writableEnded) res.end();
     } catch (e) {
       const errorCode = String(e?.code || e?.name || "STREAM_EXECUTION_FAILED").slice(0, 80);
       try {
         if (!res.headersSent) {
+          transitionStreamAbort("stream_error_before_headers");
           return next(e);
         }
         if (!controller.signal.aborted && !res.writableEnded) {
@@ -3122,7 +3533,7 @@ export async function createRuntime(opts = {}) {
       } catch {
         // Best-effort SSE failure reporting only; the stable JSON route remains authoritative.
       } finally {
-        terminalState = "failed";
+        transitionStreamAbort("stream_execution_failed");
       }
     }
   });
