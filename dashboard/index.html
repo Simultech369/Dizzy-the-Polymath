@@ -1194,6 +1194,19 @@
             <div id="audit-replay-results" class="trace-stack" style="min-height: 80px;">
               <div style="color: var(--text-muted); font-size: 0.85rem;">Enter a correlation ID above to replay its audit events.</div>
             </div>
+            <div style="margin-top: 0.9rem; padding-top: 0.85rem; border-top: 1px solid var(--border-color);">
+              <div style="font-size: 0.82rem; color: var(--text-muted); margin-bottom: 0.55rem;">
+                <strong>Trajectory Fork &amp; Divergence Compare:</strong> Compare the inspected correlation above against a candidate correlation ID, or fork at a specific 0-based hop index to classify orchestration vs. model-output drift.
+              </div>
+              <div class="search-container" style="margin-bottom: 0.65rem; flex-wrap: wrap;">
+                <label class="sr-only" for="trajectory-compare-candidate-input">Candidate Correlation ID</label>
+                <input type="text" id="trajectory-compare-candidate-input" class="search-input" placeholder="Candidate correlation_id (optional if forking)...">
+                <label class="sr-only" for="trajectory-fork-step-input">Fork Step Index</label>
+                <input type="number" id="trajectory-fork-step-input" class="search-input" min="0" step="1" style="max-width: 170px;" placeholder="Fork hop (e.g. 0)">
+                <button class="btn btn-secondary" id="btn-compare-trajectory" type="button">Compare / Fork Trajectory</button>
+              </div>
+              <div id="trajectory-compare-results" class="trace-stack" aria-live="polite"></div>
+            </div>
           </div>
         </div>
       </div>

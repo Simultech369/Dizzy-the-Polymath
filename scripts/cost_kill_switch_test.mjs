@@ -138,4 +138,40 @@ assert.equal(state.limits.max_cost_per_hour_usd, 1.00);
 assert.ok(state.lifetime_cost_usd >= 0.90);
 console.log("  [PASS] Test 6: State telemetry snapshot rendered cleanly");
 
-console.log("\n[test:cost-kill-switch] ALL 6 TESTS PASSED CLEANLY.\n");
+// TEST 7: Exact BigInt micro-USD arithmetic & concurrent reserveSpend / settleReservation TOCTOU defense
+console.log("\n[Test 7] BigInt micro-USD precision & concurrent reserveSpend TOCTOU defense...");
+const raceSwitch = new CostKillSwitch({
+  maxCostPerRequestUsd: 0.30,
+  maxCostPerSessionUsd: 0.50,
+  maxCostPerHourUsd: 1.00,
+  now: () => fixedNow,
+});
+// 0.1 + 0.2 in IEEE-754 float is 0.30000000000000004; BigInt micro-USD must equal exact 0.3
+raceSwitch.recordExecutionCost({ actualCostUsd: 0.1, sessionId: "prec_sess" });
+const exact03 = raceSwitch.recordExecutionCost({ actualCostUsd: 0.2, sessionId: "prec_sess" });
+assert.equal(exact03.session_total_usd, 0.3);
+
+// Two concurrent reservations of $0.30 against a $0.50 session cap: first succeeds, second trips synchronously!
+const r1 = raceSwitch.reserveSpend({ estimatedCostUsd: 0.30, sessionId: "race_sess" });
+assert.equal(r1.allowed, true);
+assert.ok(r1.reservationId);
+const r2 = raceSwitch.reserveSpend({ estimatedCostUsd: 0.30, sessionId: "race_sess" });
+assert.equal(r2.allowed, false);
+assert.equal(r2.state, "TRIPPED");
+assert.match(r2.reason, /session_cost_limit_exceeded/);
+
+const settled = raceSwitch.settleReservation(r1.reservationId, { actualCostUsd: 0.12 });
+assert.equal(settled.cost_recorded_usd, 0.12);
+assert.throws(() => raceSwitch.settleReservation(r1.reservationId), /Unknown or already-settled/);
+
+// Invalid settlement input must NOT drop an active reservation
+const holdSwitch = new CostKillSwitch({ maxCostPerRequestUsd: 0.30, maxCostPerSessionUsd: 0.50, maxCostPerHourUsd: 1.00, now: () => fixedNow });
+const rHold = holdSwitch.reserveSpend({ estimatedCostUsd: 0.15, sessionId: "hold_sess" });
+assert.equal(rHold.allowed, true);
+assert.throws(() => holdSwitch.settleReservation(rHold.reservationId, { actualCostUsd: -1 }));
+assert.throws(() => holdSwitch.settleReservation(rHold.reservationId, { actualCostUsd: Number.NaN }));
+const rHoldSettled = holdSwitch.settleReservation(rHold.reservationId, { actualCostUsd: 0.10 });
+assert.equal(rHoldSettled.cost_recorded_usd, 0.10, "Active reservation must remain intact after invalid settle attempt");
+console.log("  [PASS] Test 7: BigInt micro-USD, synchronous reserveSpend TOCTOU lock, and atomic settleReservation verified");
+
+console.log("\n[test:cost-kill-switch] ALL 7 TESTS PASSED CLEANLY.\n");

@@ -23,6 +23,8 @@ If this map conflicts with `DESIGN.md`, `DESIGN.md` wins.
 - `smoke_test.mjs`
 - `package.json`
 - `package-lock.json`
+- `lib/` (split into three explicit tiers mapped in `docs/doctrine_to_code_map.md`: live runtime modules imported by `agent_server.mjs`/`worker.mjs`, offline Council/evaluation harnesses invoked by `scripts/*`, and non-authoritative experimental sidecars `lib/structural_query_cache.mjs` & `lib/sqlite_operational_store.mjs`)
+- `packages/dizzy-control-plane/` (standalone zero-dependency publishable npm SDK `@simultech369/dizzy-control-plane`)
 
 ## Workspace Protocol And Repo Config
 

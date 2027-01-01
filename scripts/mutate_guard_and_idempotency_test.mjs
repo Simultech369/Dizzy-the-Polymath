@@ -601,7 +601,59 @@ try {
       });
       assert.equal(rConflict.status, 409);
       assert.equal((await rConflict.json()).code, "IDEMPOTENCY_KEY_CONFLICT");
-      console.log("  [PASS] 2f. Cold HTTP daemon restart replays SQLite-persisted Idempotency-Key cleanly.");
+
+      // Pre-SSE fieldGuard on /agent/execute/stream rejects mass-assignment BEFORE opening 200 text/event-stream
+      const streamSpoof = await fetch(`${baseUrl2}/agent/execute/stream`, {
+        method: "POST",
+        headers: authHeaders2,
+        body: JSON.stringify({ brief: "hello", bypass_hitl: true }),
+      });
+      assert.equal(streamSpoof.status, 400);
+      assert.match(streamSpoof.headers.get("content-type") || "", /application\/json/);
+      assert.equal((await streamSpoof.json()).code, "PRIVILEGED_FIELD_REJECTED");
+
+      // Machine route /api/events/trigger must NOT allow dashboard session cookie to bypass Bearer auth
+      const loginRes = await fetch(`${baseUrl2}/dashboard/session`, {
+        method: "POST",
+        redirect: "manual",
+        headers: { "content-type": "application/x-www-form-urlencoded", origin: baseUrl2 },
+        body: `token=${encodeURIComponent(TOKEN)}`,
+      });
+      const cookieHeader = (loginRes.headers.get("set-cookie") || "").split(";")[0];
+      assert.ok(cookieHeader.startsWith("dizzy_dashboard_session="));
+      const cookieMachineBypass = await fetch(`${baseUrl2}/api/events/trigger`, {
+        method: "POST",
+        headers: { "content-type": "application/json", cookie: cookieHeader, origin: baseUrl2 },
+        body: JSON.stringify({ event_id: "e1", event_type: "ping", source: "github_webhook" }),
+      });
+      assert.equal(cookieMachineBypass.status, 401, "Dashboard cookie must not bypass Bearer auth on machine webhook /api/events/trigger");
+
+      // Dashboard cookie MUST be permitted to read /api/a2a/mailbox/stats (whitelisted in isDashboardRoute)
+      const cookieMailboxStats = await fetch(`${baseUrl2}/api/a2a/mailbox/stats`, {
+        headers: { cookie: cookieHeader },
+      });
+      assert.equal(cookieMailboxStats.status, 200, "Dashboard session cookie must read /api/a2a/mailbox/stats cleanly");
+
+      // Idempotent replay on /api/operator/subscriptions
+      const subPayload = { task_id: "sub_task_99", worker_id: "worker_idem", trust_zone: "private_self" };
+      const sub1 = await fetch(`${baseUrl2}/api/operator/subscriptions`, {
+        method: "POST",
+        headers: { ...authHeaders2, "Idempotency-Key": "sub_idem_key_1" },
+        body: JSON.stringify(subPayload),
+      });
+      assert.equal(sub1.status, 200);
+      const subJ1 = await sub1.json();
+      const sub2 = await fetch(`${baseUrl2}/api/operator/subscriptions`, {
+        method: "POST",
+        headers: { ...authHeaders2, "Idempotency-Key": "sub_idem_key_1" },
+        body: JSON.stringify(subPayload),
+      });
+      assert.equal(sub2.status, 200);
+      assert.equal(sub2.headers.get("idempotency-replayed"), "true");
+      const subJ2 = await sub2.json();
+      assert.equal(subJ2.subscription.subscription_id, subJ1.subscription.subscription_id);
+
+      console.log("  [PASS] 2f. Cold HTTP daemon restart, pre-SSE stream fieldGuard, machine cookie isolation, and subscription idempotency verified.");
     } finally {
       await runtime2.stop();
     }

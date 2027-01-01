@@ -176,6 +176,152 @@ globalThis.runTest = runLocalReview;
   assert(statusElem.textContent.includes("HTTP 502"), "Status must retain HTTP status");
 }
 
+async function assertReducedMotionAndSlowPendingBehavior(source) {
+  let reducedMotionEnabled = false;
+  let fakeNowMs = 0;
+  let nextTimerId = 1;
+  const timers = new Map();
+  const scrollCalls = [];
+
+  const announcerEl = { textContent: "" };
+  const replayPanel = {
+    scrollIntoView: (opts) => scrollCalls.push(opts),
+  };
+  const replayResultsEl = {
+    innerHTML: "",
+    dataset: {},
+    closest: () => replayPanel,
+  };
+  const replayInputEl = {
+    value: "",
+    focus: () => {},
+  };
+  const replayBtnEl = {
+    disabled: false,
+    dataset: {},
+    textContent: "Inspect Chain",
+    setAttribute: () => {},
+    removeAttribute: () => {},
+  };
+  const elements = {
+    "operator-live-announcer": announcerEl,
+    "audit-replay-results": replayResultsEl,
+    "audit-replay-input": replayInputEl,
+    "btn-run-audit-replay": replayBtnEl,
+  };
+
+  function advanceTimersTo(targetMs) {
+    fakeNowMs = targetMs;
+    for (const [id, entry] of [...timers.entries()]) {
+      if (entry.dueAt <= fakeNowMs) {
+        timers.delete(id);
+        entry.fn();
+      }
+    }
+  }
+
+  const context = {
+    window: {
+      matchMedia: (query) => ({
+        media: query,
+        matches: query.includes("prefers-reduced-motion") ? reducedMotionEnabled : false,
+      }),
+      setTimeout: (fn, ms = 0) => {
+        const id = nextTimerId++;
+        timers.set(id, { fn, dueAt: fakeNowMs + Number(ms || 0) });
+        return id;
+      },
+    },
+    document: {
+      getElementById: (id) => elements[id] || null,
+    },
+    fetchJson: async () => ({
+      ok: true,
+      replay: {
+        chain_verified: true,
+        steps: [{ seq: 1, surface: "routing", event_type: "STEP_OK", summary: "ok", status: "ok" }],
+      },
+    }),
+    setTimeout: (fn, ms = 0) => {
+      const id = nextTimerId++;
+      timers.set(id, { fn, dueAt: fakeNowMs + Number(ms || 0) });
+      return id;
+    },
+    clearTimeout: (id) => {
+      timers.delete(id);
+    },
+    summaryCard: ({ title }) => `<div class="summary-card">${title}</div>`,
+    rawDetails: () => `<details></details>`,
+    setButtonBusy: (btn, text) => {
+      if (btn) {
+        btn.disabled = true;
+        btn.textContent = text;
+      }
+    },
+    resetButton: (btn) => {
+      if (btn) {
+        btn.disabled = false;
+        btn.textContent = "Inspect Chain";
+      }
+    },
+    flashButtonDone: () => {},
+    encodeURIComponent,
+    console,
+  };
+
+  vm.createContext(context);
+  const utilSlice = source.slice(0, source.indexOf("const DASHBOARD_SLASH_COMMANDS"));
+  const announcerStart = source.indexOf("function announceOperatorStatus(");
+  const announcerEnd = source.indexOf("function readUiPrefs(", announcerStart);
+  const replayStart = source.indexOf("let auditReplayRequestSeq = 0;");
+  const replayEnd = source.indexOf("async function runTrajectoryCompare(", replayStart);
+  assert(announcerStart >= 0 && announcerEnd > announcerStart, "announceOperatorStatus slice must exist");
+  assert(replayStart >= 0 && replayEnd > replayStart, "runAuditReplay slice must exist");
+
+  vm.runInContext(`
+${utilSlice}
+${source.slice(announcerStart, announcerEnd)}
+${source.slice(replayStart, replayEnd)}
+globalThis.prefersReducedMotion = prefersReducedMotion;
+globalThis.scheduleSlowPendingAnnouncement = scheduleSlowPendingAnnouncement;
+globalThis.runAuditReplay = runAuditReplay;
+`, context);
+
+  // 1. Honest >400ms pending timer: silent at 399ms, announces at 401ms, and never fires when cancelled early
+  announcerEl.textContent = "";
+  fakeNowMs = 0;
+  const slow1 = context.scheduleSlowPendingAnnouncement("Waiting for slow RPC...");
+  advanceTimersTo(399);
+  assert.strictEqual(slow1.didFire(), false, "Pending notice must not fire before 400ms");
+  assert.strictEqual(announcerEl.textContent, "");
+  advanceTimersTo(401);
+  assert.strictEqual(slow1.didFire(), true, "Pending notice must fire once RPC exceeds 400ms");
+  assert.strictEqual(announcerEl.textContent, "Waiting for slow RPC...");
+
+  announcerEl.textContent = "";
+  const fast1 = context.scheduleSlowPendingAnnouncement("Should never fire");
+  advanceTimersTo(650); // +249ms < 400ms
+  fast1.cancel();
+  advanceTimersTo(1200);
+  assert.strictEqual(fast1.didFire(), false, "Fast <400ms response must cancel pending notice");
+  assert.strictEqual(announcerEl.textContent, "");
+
+  // 2. OS prefers-reduced-motion behavior change: smooth when false -> auto (instant swap, no travel) when true
+  reducedMotionEnabled = false;
+  assert.strictEqual(context.prefersReducedMotion(), false);
+  await context.runAuditReplay("corr_motion_off", null, { scroll: true });
+  assert.strictEqual(scrollCalls.length, 1);
+  assert.strictEqual(scrollCalls[0].behavior, "smooth", "Default motion mode uses smooth scroll");
+
+  reducedMotionEnabled = true;
+  replayResultsEl.dataset.auditLoaded = "0";
+  assert.strictEqual(context.prefersReducedMotion(), true);
+  await context.runAuditReplay("corr_motion_reduce", null, { scroll: true });
+  assert.strictEqual(scrollCalls.length, 2);
+  assert.strictEqual(scrollCalls[1].behavior, "auto", "Reduced-motion mode must switch scrollIntoView to auto (no travel animation)");
+  assert.strictEqual(replayResultsEl.dataset.auditLoaded, "1", "Instant state swap must complete cleanly under reduced motion");
+}
+
 async function run() {
   console.log("=== W-0105 Dashboard Public Surface Test Suite ===");
 
@@ -190,6 +336,7 @@ async function run() {
   assertInitialDashboardTruthfulness(htmlSource);
   assertDashboardResetStorageFailureBehavior(jsSource);
   await assertLocalReviewFailureRendersReceipt(jsSource);
+  await assertReducedMotionAndSlowPendingBehavior(jsSource);
   assert(htmlSource.includes('<meta name="description"'), "dashboard should include a factual meta description");
   assert(htmlSource.includes("<title>Dizzy Local Operator Dashboard</title>"), "dashboard title should identify the local operator surface");
   assert(htmlSource.includes("Receipt &amp; Capability Evidence"), "dashboard should label receipts as evidence rather than broad proof");
@@ -528,6 +675,7 @@ async function run() {
       "/api/operator/council-bridge-status",
       "/api/operator/inbox",
       "/api/operator/budget-status",
+      "/api/operator/trajectory-replay",
     ];
     for (const route of apiRoutes) {
       const response = await fetch(`${base}${route}`, { headers });

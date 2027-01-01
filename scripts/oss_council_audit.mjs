@@ -356,6 +356,19 @@ async function runAudit() {
     results.layers.governance.details.push("Pass: Manual redirect mode enforced");
   }
 
+  // Check 3: Canonical Doctrine-to-Code Map live reachability & link integrity
+  const docCheck = spawnSync(process.execPath, [path.join(ROOT_DIR, "scripts/doc_reference_check.mjs")], {
+    cwd: ROOT_DIR,
+    encoding: "utf8",
+  });
+  if (docCheck.status !== 0) {
+    logFailure(`Governance Breach: Doctrine-to-code map or document reference check failed: ${docCheck.stderr || docCheck.stdout}`);
+    results.layers.governance.details.push("Doctrine-to-code map / doc reference check failed");
+    govFailed = true;
+  } else {
+    results.layers.governance.details.push("Pass: Doctrine-to-code map live reachability verified");
+  }
+
   if (govFailed) {
     results.layers.governance.status = "FAILED";
     logFailure("Layer 2 check failed. Aborting council audit.");

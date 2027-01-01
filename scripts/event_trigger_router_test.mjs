@@ -107,4 +107,47 @@ assert.equal(novelEvent.workflow_state, EVENT_TRIGGER_STATES.MODEL_TRIAGED);
 assert.equal(novelEvent.model_invoked, true);
 assert.equal(modelCalls, 1);
 
+// 5. Re-subscribing an existing task_id with a new thread_id cleans up the orphaned old thread_id index
+router.subscribeTask({
+  taskId: "task_pr_42",
+  threadId: "thread_gh_42_v2",
+  workerId: "worker_beta",
+  trustZone: "trusted_collaborator",
+  allowedSources: ["github_webhook"],
+});
+assert.equal(router.taskSubscriptions.has("thread:thread_gh_42"), false, "Orphaned old thread subscription index must be removed");
+assert.equal(router.taskSubscriptions.get("thread:thread_gh_42_v2")?.worker_id, "worker_beta");
+
+// 6. Bounded maxSubscriptions cap evicts oldest subscriptions cleanly (including single-key task-only subscriptions)
+const cappedRouter = new EventTriggerRouter({ maxSubscriptions: 50, maxSeenEvents: 100 });
+for (let i = 0; i < 80; i += 1) {
+  cappedRouter.subscribeTask({
+    taskId: `t_only_${i}`,
+    workerId: "worker_pool",
+    trustZone: "private_self",
+  });
+}
+assert.ok(cappedRouter.listSubscriptions().length <= 50, "Single-key subscriptions must obey maxSubscriptions cap");
+
+// 7. unsubscribeTask removes paired task:<id> AND thread:<id> indexes; seenEventIds stays <= maxSeenEvents
+const pairSub = cappedRouter.subscribeTask({
+  taskId: "t_pair_1",
+  threadId: "th_pair_1",
+  workerId: "worker_pair",
+  trustZone: "private_self",
+});
+assert.ok(pairSub.subscription_id);
+assert.equal(cappedRouter.unsubscribeTask({ taskId: "t_pair_1" }), true);
+assert.equal(cappedRouter.taskSubscriptions.has("thread:th_pair_1"), false, "unsubscribeTask must clean up paired thread index");
+
+for (let i = 0; i < 105; i += 1) {
+  await cappedRouter.ingestEvent({
+    event_id: `seen_cap_${i}`,
+    event_type: "ping",
+    source: "github_webhook",
+    trust_zone: "outside_contact",
+  });
+}
+assert.ok(cappedRouter.seenEventIds.size <= 100, "seenEventIds must never exceed maxSeenEvents");
+
 console.log("EVENT_TRIGGER_ROUTER_TESTS_OK");

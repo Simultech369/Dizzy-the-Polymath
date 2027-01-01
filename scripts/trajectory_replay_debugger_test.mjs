@@ -168,4 +168,99 @@ assert.equal(costDiff.primary_classification, DIVERGENCE_CLASSES.LATENCY_COST_RE
 assert.ok(costDiff.divergences.some((d) => d.type === "COST_REGRESSION"));
 console.log("  [PASS] Test 8: Cost regression identified and tagged with LATENCY_COST_REGRESSION");
 
-console.log("\n[test:trajectory-debugger] ALL 8 REPLAY & DIFF TESTS PASSED CLEANLY.\n");
+// TEST 9: Confidence 0 preservation, maxHops cap, deep-clone fork isolation, & live HTTP /api/operator/trajectory-replay
+console.log("\n[Test 9] Verifying confidence=0, maxHops cap, deep-clone fork isolation, and live HTTP endpoints...");
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { startServer } from "../agent_server.mjs";
+
+const zeroConfSession = new TrajectoryDebugSession({ maxHops: 2 });
+const nestedArgs = { filter: { epoch: 4 } };
+const hop0 = zeroConfSession.recordHop({
+  actor: "agent",
+  stage: "abstain",
+  tool: "verify_claim",
+  args: nestedArgs,
+  confidence: 0,
+});
+assert.equal(hop0.metrics.confidence, 0, "confidence: 0 must be preserved instead of coerced to 1.0");
+nestedArgs.filter.epoch = 999;
+assert.equal(hop0.args.filter.epoch, 4, "recordHop must deep-clone nested args");
+const deepFork = zeroConfSession.forkAt(0);
+assert.notEqual(deepFork.hops[0].args.filter, hop0.args.filter, "forkAt must deep-clone nested hop objects");
+assert.throws(() => zeroConfSession.forkAt(Number.NaN), /Invalid fork stepIndex/);
+assert.throws(() => zeroConfSession.forkAt(0.5), /Invalid fork stepIndex/);
+zeroConfSession.recordHop({ actor: "agent", stage: "step_2" });
+assert.throws(
+  () => zeroConfSession.recordHop({ actor: "agent", stage: "overflow" }),
+  /maxHops \(2\) exceeded/
+);
+
+const trajTmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "dizzy-traj-http-"));
+const TRAJ_TOKEN = "traj-debugger-http-test-token-32-chars";
+const srv = await startServer({
+  port: 0,
+  bindHost: "127.0.0.1",
+  dashboardEnabled: true,
+  authToken: TRAJ_TOKEN,
+  publicSurfaceMode: "closed",
+  redisUrl: "",
+  auditLedgerPath: path.join(trajTmpDir, "audit.jsonl"),
+  hitlLedgerDir: path.join(trajTmpDir, "hitl"),
+  hitlSecret: TRAJ_TOKEN,
+});
+try {
+  const baseUrl = `http://127.0.0.1:${srv.boundPort}`;
+  const authHeaders = {
+    authorization: `Bearer ${TRAJ_TOKEN}`,
+    "content-type": "application/json",
+    origin: baseUrl,
+  };
+  await fetch(`${baseUrl}/api/operator/subscriptions`, {
+    method: "POST",
+    headers: authHeaders,
+    body: JSON.stringify({ task_id: "traj_t1", worker_id: "worker_a", trust_zone: "private_self" }),
+  });
+  await fetch(`${baseUrl}/api/operator/budget-reset`, {
+    method: "POST",
+    headers: authHeaders,
+    body: JSON.stringify({ session_id: "traj_s1" }),
+  });
+
+  const getRes = await fetch(`${baseUrl}/api/operator/trajectory-replay?fork_at=0`, {
+    headers: { authorization: `Bearer ${TRAJ_TOKEN}` },
+  });
+  assert.equal(getRes.status, 200);
+  const getJson = await getRes.json();
+  assert.equal(getJson.ok, true);
+  assert.equal(getJson.chain_verified, true);
+  assert.ok(getJson.session.hop_count >= 2);
+  assert.equal(getJson.forked_session.hop_count, 1);
+
+  const cmpRes = await fetch(`${baseUrl}/api/operator/trajectory-replay/compare`, {
+    method: "POST",
+    headers: { ...authHeaders, "Idempotency-Key": "traj_cmp_idem_1" },
+    body: JSON.stringify({ fork_step_index: 0 }),
+  });
+  assert.equal(cmpRes.status, 200);
+  const cmpJson = await cmpRes.json();
+  assert.equal(cmpJson.ok, true);
+  assert.equal(cmpJson.diff_receipt.primary_classification, DIVERGENCE_CLASSES.ORCHESTRATION_BUG);
+  assert.equal(cmpJson.forked_session.hop_count, 1);
+
+  const cmpReplay = await fetch(`${baseUrl}/api/operator/trajectory-replay/compare`, {
+    method: "POST",
+    headers: { ...authHeaders, "Idempotency-Key": "traj_cmp_idem_1" },
+    body: JSON.stringify({ fork_step_index: 0 }),
+  });
+  assert.equal(cmpReplay.status, 200);
+  assert.equal(cmpReplay.headers.get("idempotency-replayed"), "true");
+  assert.equal((await cmpReplay.json()).diff_receipt.receipt_sha256, cmpJson.diff_receipt.receipt_sha256);
+} finally {
+  await srv.stop();
+  fs.rmSync(trajTmpDir, { recursive: true, force: true });
+}
+console.log("  [PASS] Test 9: Confidence=0, maxHops cap, deep-clone fork isolation, and live HTTP endpoints verified");
+
+console.log("\n[test:trajectory-debugger] ALL 9 REPLAY & DIFF TESTS PASSED CLEANLY.\n");

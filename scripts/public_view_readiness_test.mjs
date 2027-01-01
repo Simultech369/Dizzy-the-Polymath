@@ -44,6 +44,7 @@ const asciiDocs = {
   "PR_W0068_DESCRIPTION.md": read("PR_W0068_DESCRIPTION.md"),
   "docs/public_truth_language.md": read("docs/public_truth_language.md"),
   "docs/positioning_and_doctrine.md": read("docs/positioning_and_doctrine.md"),
+  "docs/doctrine_to_code_map.md": read("docs/doctrine_to_code_map.md"),
 };
 
 const allDocs = {

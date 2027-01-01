@@ -30,12 +30,13 @@ Read according to your current depth of investigation:
 
 ### 3. Advanced Architect (Doctrine & Governance)
 7. [DESIGN.md](DESIGN.md) - canonical human source of truth and decision record.
-8. [INTERACTION_NORMS.md](INTERACTION_NORMS.md) - plain-language interaction and governance summary.
-9. [PROMPT_CORE.md](PROMPT_CORE.md) - compact live behavioral core.
-10. [MECHANISM_SIEVE.md](MECHANISM_SIEVE.md) - converting anti-extractive values into mechanisms.
-11. [MECHANISMS.md](MECHANISMS.md) - reusable design mechanisms.
-12. [CHOKEPOINTS.md](CHOKEPOINTS.md) - self-inspection map for dependency, capture, and exit risks.
-13. [RUNBOOK.md](RUNBOOK.md) - practical operational deployment.
+8. [Doctrine to Code Map](docs/doctrine_to_code_map.md) - self-auditing map from claims to live runtime modules, offline Council harnesses, experimental sidecars, and verification commands.
+9. [INTERACTION_NORMS.md](INTERACTION_NORMS.md) - plain-language interaction and governance summary.
+10. [PROMPT_CORE.md](PROMPT_CORE.md) - compact live behavioral core.
+11. [MECHANISM_SIEVE.md](MECHANISM_SIEVE.md) - converting anti-extractive values into mechanisms.
+12. [MECHANISMS.md](MECHANISMS.md) - reusable design mechanisms.
+13. [CHOKEPOINTS.md](CHOKEPOINTS.md) - self-inspection map for dependency, capture, and exit risks.
+14. [RUNBOOK.md](RUNBOOK.md) - practical operational deployment.
 
 That path is enough to understand the current system. The rest is detail.
 
@@ -47,8 +48,10 @@ That path is enough to understand the current system. The rest is detail.
 - [lib/md_retriever.mjs](lib/md_retriever.mjs): scoped Markdown retrieval with snippet provenance.
 - [lib/memory_graph.mjs](lib/memory_graph.mjs): local derived memory graph.
 - [lib/model_router.mjs](lib/model_router.mjs): minimal chat/utility routing roles over existing backends.
-- [lib/tools.mjs](lib/tools.mjs): explicit tool execution helpers.
+- [lib/tools.mjs](lib/tools.mjs): explicit tool execution helpers with zone allowlists, SSRF guards, and schema validation.
 - [lib/queue.mjs](lib/queue.mjs) and [worker.mjs](worker.mjs): optional Redis-backed tool-job queue.
+- [packages/dizzy-control-plane/](packages/dizzy-control-plane/): standalone zero-dependency npm SDK (`CostKillSwitch`, `RunawayExecutionWatchdog`, and x402 v2 spend interceptor).
+- Offline verification/eval modules in `lib/` (such as `lib/receipt_trace_viewer.mjs`, `lib/shadow_routing_comparator.mjs`, and `lib/memory_wiki_adapter.mjs`) and experimental sidecars (`lib/structural_query_cache.mjs`, `lib/sqlite_operational_store.mjs`) are classified in [Doctrine to Code Map](docs/doctrine_to_code_map.md).
 
 ## Governing Core
 

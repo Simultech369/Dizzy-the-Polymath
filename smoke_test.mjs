@@ -1,5 +1,6 @@
 import { startServer } from "./agent_server.mjs";
 import fs from "fs";
+import vm from "node:vm";
 
 async function must(ok, msg) {
   if (!ok) throw new Error(msg);
@@ -157,6 +158,93 @@ try {
   const authHealth = await fetch(`http://127.0.0.1:${port}/health`).then((r) => r.json());
   await must(authHealth.ok === true, "health should stay open on loopback binding");
 
+  // Behavioral OS reduced-motion & >400ms honest-pending smoke verification
+  const dashJs = await fetch(`http://127.0.0.1:${port}/assets/dashboard.js`, {
+    headers: { ...AUTH_HEADERS, "Cookie": sessionCookie },
+  }).then((r) => r.text());
+  await must(dashHtml.includes("@media (prefers-reduced-motion: reduce)"), "dashboard HTML missing prefers-reduced-motion media query");
+  await must(dashHtml.includes("scroll-behavior: auto !important"), "dashboard HTML reduced-motion rule missing instant scroll-behavior");
+
+  let smokeReduceMotion = false;
+  let smokeNowMs = 0;
+  let smokeTimerSeq = 1;
+  const smokeTimers = new Map();
+  const smokeScrolls = [];
+  const smokeAnnouncer = { textContent: "" };
+  const smokeReplayResults = {
+    innerHTML: "",
+    dataset: {},
+    closest: () => ({ scrollIntoView: (opts) => smokeScrolls.push(opts) }),
+  };
+  const smokeCtx = {
+    window: {
+      matchMedia: (q) => ({ media: q, matches: q.includes("prefers-reduced-motion") ? smokeReduceMotion : false }),
+      setTimeout: (fn, ms = 0) => {
+        const id = smokeTimerSeq++;
+        smokeTimers.set(id, { fn, dueAt: smokeNowMs + Number(ms || 0) });
+        return id;
+      },
+    },
+    document: {
+      getElementById: (id) => (
+        id === "operator-live-announcer" ? smokeAnnouncer
+          : id === "audit-replay-results" ? smokeReplayResults
+            : id === "audit-replay-input" ? { value: "", focus: () => {} }
+              : id === "btn-run-audit-replay" ? { disabled: false, dataset: {}, textContent: "Inspect Chain" }
+                : null
+      ),
+    },
+    fetchJson: async () => ({
+      ok: true,
+      replay: { chain_verified: true, steps: [{ seq: 1, surface: "system", event_type: "SMOKE", summary: "ok", status: "ok" }] },
+    }),
+    setTimeout: (fn, ms = 0) => {
+      const id = smokeTimerSeq++;
+      smokeTimers.set(id, { fn, dueAt: smokeNowMs + Number(ms || 0) });
+      return id;
+    },
+    clearTimeout: (id) => smokeTimers.delete(id),
+    summaryCard: ({ title }) => `<div>${title}</div>`,
+    rawDetails: () => `<details></details>`,
+    setButtonBusy: () => {},
+    resetButton: () => {},
+    flashButtonDone: () => {},
+    encodeURIComponent,
+    console,
+  };
+  vm.createContext(smokeCtx);
+  const utilPart = dashJs.slice(0, dashJs.indexOf("const DASHBOARD_SLASH_COMMANDS"));
+  const annStart = dashJs.indexOf("function announceOperatorStatus(");
+  const annEnd = dashJs.indexOf("function readUiPrefs(", annStart);
+  const repStart = dashJs.indexOf("let auditReplayRequestSeq = 0;");
+  const repEnd = dashJs.indexOf("async function runTrajectoryCompare(", repStart);
+  vm.runInContext(`${utilPart}\n${dashJs.slice(annStart, annEnd)}\n${dashJs.slice(repStart, repEnd)}\nglobalThis.runAuditReplay = runAuditReplay;\nglobalThis.scheduleSlowPendingAnnouncement = scheduleSlowPendingAnnouncement;`, smokeCtx);
+
+  const advanceSmokeClock = (ms) => {
+    smokeNowMs = ms;
+    for (const [id, item] of [...smokeTimers.entries()]) {
+      if (item.dueAt <= smokeNowMs) {
+        smokeTimers.delete(id);
+        item.fn();
+      }
+    }
+  };
+  const pendingProbe = smokeCtx.scheduleSlowPendingAnnouncement("Pending >400ms...");
+  advanceSmokeClock(399);
+  await must(pendingProbe.didFire() === false && smokeAnnouncer.textContent === "", "pending must not fire at 399ms");
+  advanceSmokeClock(401);
+  await must(pendingProbe.didFire() === true && smokeAnnouncer.textContent === "Pending >400ms...", "pending must fire at 401ms");
+
+  smokeReduceMotion = false;
+  await smokeCtx.runAuditReplay("smoke_corr", null, { scroll: true });
+  await must(smokeScrolls[0]?.behavior === "smooth", "expected smooth scroll when reduced-motion is off");
+  smokeReduceMotion = true;
+  smokeReplayResults.dataset.auditLoaded = "0";
+  await smokeCtx.runAuditReplay("smoke_corr", null, { scroll: true });
+  await must(smokeScrolls[1]?.behavior === "auto", "expected auto instant swap when OS prefers-reduced-motion is on");
+  await must(smokeReplayResults.dataset.auditLoaded === "1", "expected instant state swap under reduced motion");
+
+  console.log("SMOKE_REDUCED_MOTION_OK");
   console.log("SMOKE_AUTH_OK");
 } finally {
   await authed.stop();

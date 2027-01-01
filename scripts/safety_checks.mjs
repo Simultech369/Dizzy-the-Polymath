@@ -1347,6 +1347,32 @@ function makeFakeRedisForQueue(jobMap, queueIds = []) {
         await this.hSet(jobKey, { dlq_enqueued_at_ms: options.arguments[1] });
         return 1;
       }
+      if (options.keys.length === 2 && String(options.keys[0]).includes("delayed") && String(options.keys[1]).includes("ready")) {
+        const nowVal = Number(options.arguments[0] || Date.now());
+        const maxCount = Number(options.arguments[1] || 50);
+        const jobPrefix = String(options.arguments[2] || "");
+        const movedIds = [];
+        for (let idx = delayed.length - 1; idx >= 0 && movedIds.length < maxCount; idx -= 1) {
+          const item = delayed[idx];
+          const entries = Array.isArray(item?.entries) ? item.entries : [];
+          const dueEntries = entries.filter((e) => Number(e.score) <= nowVal);
+          if (dueEntries.length === entries.length && dueEntries.length > 0) {
+            delayed.splice(idx, 1);
+            for (const e of dueEntries) movedIds.push(e.value);
+          }
+        }
+        if (jobPrefix) {
+          for (const id of movedIds) {
+            const jk = `${jobPrefix}${id}`;
+            const cur = jobMap.get(jk);
+            if (cur && cur.status === "retry_scheduled") {
+              jobMap.set(jk, { ...cur, status: "queued", updated_at_ms: String(nowVal) });
+            }
+          }
+        }
+        if (movedIds.length) ready.unshift(...movedIds);
+        return movedIds.length;
+      }
       if (options.keys.length === 1) {
         const current = jobMap.get(options.keys[0]) ?? {};
         if (current.claim_owner !== options.arguments[0]) return 0;
@@ -1665,6 +1691,21 @@ async function testWorkerCycleRetryAndDeath() {
   assert.deepEqual(retryRedis.processing, []);
   assert.match(retryJobMap.get(keys.job("job-retry")).last_error, /^JOB_FAILED code=ETIMEDOUT reason=etimedout$/);
   assert.doesNotMatch(retryJobMap.get(keys.job("job-retry")).last_error, /retrysecret/);
+
+  // Cycle 2: Once backoff elapses, moveDueDelayed + claimReadyJob MUST reset retry_scheduled -> queued and execute to succeeded (zero silent drop!)
+  retryRedis.delayed[0].entries[0].score = 0;
+  let secondAttemptRan = false;
+  const retryCycle2 = await runWorkerCycle(retryRedis, keys, async (claimedJob) => {
+    secondAttemptRan = true;
+    assert.equal(claimedJob.id, "job-retry");
+    return { recovered_ok: true };
+  });
+  assert.equal(secondAttemptRan, true, "Scheduled retry job must execute on cycle 2 instead of being dropped");
+  assert.equal(retryCycle2.kind, "succeeded");
+  assert.equal(retryJobMap.get(keys.job("job-retry")).status, "succeeded");
+  assert.equal(retryJobMap.get(keys.job("job-retry")).attempts, "2");
+  assert.equal(retryRedis.delayed.length, 0);
+  assert.equal(retryRedis.ready.length, 0);
 
   const deadJobMap = new Map([
     [keys.job("job-dead"), {

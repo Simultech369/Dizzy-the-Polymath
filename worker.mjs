@@ -15,7 +15,13 @@ const keys = makeQueueKeys(prefix);
 console.log(`[worker] redis=${redisUrl} prefix=${prefix}`);
 
 await workerLoop(redis, keys, async (job) => {
-  if (job.type === "tool") return runToolJob(job, { actorId: "worker", sessionId: `worker_job_${job.id || "unknown"}` });
+  if (job.type === "tool") {
+    return runToolJob(job, {
+      trustZone: job.trustZone,
+      actorId: "worker",
+      sessionId: `worker_job_${job.id || "unknown"}`,
+    });
+  }
   if (job.type === "runbook" || job.type === "fsm") {
     return executeStateMFsm({
       runbookName: job.runbookName || `worker_runbook_${job.id || "task"}`,

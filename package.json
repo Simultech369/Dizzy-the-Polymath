@@ -148,7 +148,7 @@
     "license": "ISC",
     "type": "commonjs",
     "engines": {
-        "node": ">=20.18.1"
+        "node": ">=20.19.0"
     },
     "dependencies": {
         "ethers": "^6.16.0",
@@ -157,6 +157,6 @@
         "redis": "^5.11.0"
     },
     "overrides": {
-        "ws": "^8.23.1"
+        "ws": "^8.23.4"
     }
 }

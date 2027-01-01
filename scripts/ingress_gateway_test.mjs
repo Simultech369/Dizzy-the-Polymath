@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import {
   createProviderCircuitBreaker,
+  pruneExpiredTokenBudgetBuckets,
   reserveFixedWindowQuota,
   reserveTokenBudget,
   selectProviderWithCircuit,
@@ -8,6 +9,22 @@ import {
 import { startServer } from "../agent_server.mjs";
 
 console.log("=== W-0067 Ingress Gateway Test Suite ===");
+
+// Verify bounded maxBuckets LRU cap and token-budget bucket pruning
+const cappedRateBuckets = new Map();
+for (let i = 0; i < 15; i += 1) {
+  reserveFixedWindowQuota(cappedRateBuckets, `ip_${i}`, { windowMs: 60000, max: 10, maxBuckets: 5 }, 1000);
+}
+assert.ok(cappedRateBuckets.size <= 5, "rateBuckets must obey maxBuckets LRU cap");
+
+const cappedBudgetBuckets = new Map();
+for (let i = 0; i < 15; i += 1) {
+  reserveTokenBudget(cappedBudgetBuckets, `ip_${i}`, { windowMs: 1000, max: 10, requestCost: 1, maxBuckets: 5 }, 0);
+}
+assert.ok(cappedBudgetBuckets.size <= 5, "budgetBuckets must obey maxBuckets LRU cap");
+const prunedBudgetCount = pruneExpiredTokenBudgetBuckets(cappedBudgetBuckets, { windowMs: 1000, max: 10 }, 2000);
+assert.equal(prunedBudgetCount, 5, "Refilled stale budget buckets must be pruned after windowMs");
+assert.equal(cappedBudgetBuckets.size, 0);
 
 const quotaBuckets = new Map();
 const firstQuota = reserveFixedWindowQuota(quotaBuckets, "client-a", { windowMs: 1000, max: 1 }, 100);
