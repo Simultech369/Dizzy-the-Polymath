@@ -99,6 +99,12 @@ const CHECKS = [
     command: ["node", "scripts/connection_scan.mjs", "--check"],
     severity: "yellow",
   },
+  {
+    id: "sdk-control-plane",
+    label: "Standalone dizzy-control-plane SDK tests",
+    command: ["node", "--test", "packages/dizzy-control-plane/test/dizzy_control_plane.test.mjs"],
+    severity: "red",
+  },
 ];
 
 function runCheck(check) {

@@ -35,7 +35,7 @@ Dizzy is **not** another autopilot, chatbot companion, or MCP-maxed harness.
 2. **Not an Agent Framework**: Native StateM + tamper-evident verification receipts, not a LangChain/LangGraph-shaped platform.
 3. **Not Infinite Multi-Agent Crews**: Small, specialized council roles with typed handoffs, not swarm cosplay.
 4. **Not MCP-Maxed**: MCP is an optional external surface, never the product center.
-5. **Not a Prompt-Only Startup**: Doctrine + runtime + 57+ deterministic test suites; prompts are not the company.
+5. **Not a Prompt-Only Startup**: Doctrine + runtime + deterministic test suites (mapped in [Doctrine to Code Map](doctrine_to_code_map.md)); prompts are not the company.
 6. **Not "Just Add RAG"**: Scoped, zone-partitioned retrieval--not "we vectorized the codebase into Pinecone."
 7. **Not Autopilot Software**: The operator remains in control; Dizzy proposes, but does not independently authorize external actions.
 8. **Not Framework Tribalism**: Mechanisms and proofs matter more than framework fashion.

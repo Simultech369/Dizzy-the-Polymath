@@ -18,13 +18,13 @@
 
 **Current public-view status:** this repository is ready for serious collaborator review from this checkout, not a hosted production launch. Public and dashboard wording follows [Public Truth Language](docs/public_truth_language.md): say what is verified, what is rehearsal, what is local, and what remains operator-mediated.
 
-`/api/a2a/incoming` is a single-runtime, shared-secret signed JSON ingress proof (with optional local Ed25519 trust-store verification, persistent local SQLite/JSONL replay-nonce windowing across restarts, and signed local outbound completion/rejection receipts via `GET /api/operator/a2a/receipts`). It does not prove external peer identity, distributed cross-host replay protection, or cross-runtime federation. Start with [QUICKSTART.md](QUICKSTART.md) or [Dizzy Thesis In 15 Minutes](docs/thesis_in_15_minutes.md). For background orientation, see [Worldview and Governance Direction](docs/worldview_and_governance_direction.md).
+`/api/a2a/incoming` is a single-runtime, shared-secret signed JSON ingress proof (with optional local Ed25519 trust-store verification, persistent local SQLite/JSONL replay-nonce windowing across restarts, and signed local outbound completion/rejection receipts via `GET /api/operator/a2a/receipts`). It does not prove external peer identity, distributed cross-host replay protection, or cross-runtime federation. Start with [QUICKSTART.md](QUICKSTART.md), [Dizzy Thesis In 15 Minutes](docs/thesis_in_15_minutes.md), or the self-auditing [Doctrine to Code Map](docs/doctrine_to_code_map.md). For background orientation, see [Worldview and Governance Direction](docs/worldview_and_governance_direction.md).
 
 ---
 
 ## Quick Start (Windows and Mac/Linux)
 
-Node.js 20.18.1+ is required. Redis and external model API keys are optional for local verification.
+Node.js 20.19.0+ is required. Redis and external model API keys are optional for local verification.
 
 ### Mac / Linux (Bash + `curl`)
 
@@ -87,7 +87,7 @@ Invoke-RestMethod -Uri "http://127.0.0.1:3000/api/operator/inbox" -Headers $head
 Dizzy enforces bounded, expiring memory rather than ambient infinite retention.
 
 ### 1. Five Memory Stages + Explicit Deletion
-Implemented in `lib/cognitive_memory_engine.mjs`, `lib/memory_hygiene_scanner.mjs`, and `lib/memory_wiki_adapter.mjs` (see [Memory Wiki Examples](docs/memory_wiki_examples.md)):
+Implemented in `lib/cognitive_memory_engine.mjs` and `lib/memory_hygiene_scanner.mjs` (with offline/eval path-jailed Markdown wiki compilation in `lib/memory_wiki_adapter.mjs`; see [Memory Wiki Examples](docs/memory_wiki_examples.md)):
 
 1. **Capture**: Checks `lib/capture_eligibility.mjs` and `lib/durable_write_policy.mjs`, scans for poisoned instructions or raw secrets, and assigns an explicit `trust_zone` and `sensitivity_tier` (`public_safe`, `normal`, `do_not_export`).
 2. **Consolidate**: Deduplicates and merges records strictly inside `canonical_key + trust_zone + sensitivity_tier` so private notes never collapse into public records.
@@ -121,7 +121,7 @@ Every core governance rule is backed by a deterministic local test command:
 | :--- | :--- | :--- |
 | Explicit workflow states, crash-safe HITL resume, illegal-jump rejection | `lib/workflow_state_machines.mjs`, `lib/hitl_approval_gateway.mjs` | `npm run test:workflow-states` |
 | Loopback auth, rate limits, proxy IP mistrust, symlink & HTTP bounds | `agent_server.mjs`, `lib/ingress_gateway.mjs` | `npm test` |
-| Unified hash-linked audit ledger & debug replay | `lib/unified_audit_ledger.mjs`, `lib/receipt_trace_viewer.mjs` | `npm run test:audit-ledger` |
+| Unified hash-linked audit ledger, replay, and trajectory diffing | `lib/unified_audit_ledger.mjs`, `lib/trajectory_replay_debugger.mjs` (offline trace viewer: `lib/receipt_trace_viewer.mjs`) | `npm run test:audit-ledger && npm run test:trajectory-debugger` |
 | Tool sandbox zone allowlists, traversal block, input/output PII scrub | `lib/tool_guardrails_middleware.mjs`, `lib/tools.mjs` | `npm run test:tool-guardrails` |
 | Signed A2A ingress (HMAC/Ed25519), persistent replay window, signed outbound receipts & mailbox sanitization | `lib/a2a_boundary_guard.mjs`, `lib/a2a_replay_window_store.mjs`, `lib/a2a_mailbox_bridge.mjs`, `lib/a2a_council_live_bridge.mjs` | `npm run test:a2a-boundary && npm run test:a2a-replay-window && npm run test:a2a-mailbox` |
 | Local Ollama weight digest pinning & static GGUF/safetensors format gate (no backdoor-free claim) | `lib/ollama_weight_integrity.mjs`, `lib/openai_compat_client.mjs`, `lib/review_model_runner.mjs` | `npm run test:ollama-weight-integrity` |
@@ -148,7 +148,7 @@ Every core governance rule is backed by a deterministic local test command:
 
 | Surface | Status & Boundary |
 | :--- | :--- |
-| Local HTTP Control Plane | `/health` (models, mailbox, disk, cold seats), `/prompt`, `/governance`, `/dispatch/incoming`, `/agent/execute/stream`, `/api/events/trigger`, `/api/operator/inbox` |
+| Local HTTP Control Plane | `/health` (models, mailbox, disk, cold seats), `/prompt`, `/governance`, `/dispatch/incoming`, `/agent/execute/stream`, `/api/events/trigger`, `/api/operator/inbox`, `/api/operator-continuity/verify`, `/api/operator-continuity/revoke-export`, `/api/operator/memory-decay`, `/api/operator/trajectory-replay` |
 | Guided Trust Cockpit Dashboard | Opt-in at `http://localhost:3000/dashboard` only when `DIZZY_DASHBOARD_ENABLED=1` is set before `npm start`. Operator captured the W-0106 walkthrough screenshots offline. No repository path or PR attachment is recorded in this checkout, so this is operator-observed evidence rather than a repository-verifiable launch artifact. W-0106 is operationally resolved. Deterministic HTTP, cookie-isolation, anti-slop, and Operator Inbox/Budget API proof is committed at [`docs/evidence/w0106_dashboard_mechanical_proof.json`](docs/evidence/w0106_dashboard_mechanical_proof.json) and verified in CI via `npm run test:dashboard-proof` (no headless browser). |
 | Capability & Work-Type Router | Routes math/logic/invariants to deterministic T0 handlers or offline Council checks; routes natural language across bounded tiers with ordered fallback (`stronger -> weaker -> local -> cache`) and spend caps (`lib/cost_kill_switch.mjs`). See **External Gateway Posture** in [`docs/external_gateway_posture.md`](docs/external_gateway_posture.md): external routers provide reach, never verification authority. |
 | Experimental Sidecars | `lib/sqlite_operational_store.mjs` and `lib/structural_query_cache.mjs` are retained as reversible local Experimental sidecars, non-authoritative over canonical state. |
@@ -172,7 +172,7 @@ Every core governance rule is backed by a deterministic local test command:
 | **Safety, PII & Grounding** | `lib/tool_guardrails_middleware.mjs`, `lib/pii_safe_inference_proxy.mjs`, `lib/inter_agent_sanitization_proxy.mjs`, `lib/citation_grounding_verifier.mjs` | Tool sandboxing, hosted-call PII masking, A2A sanitization, and source-grounded verification |
 | **Memory & Audit Ledger** | `lib/cognitive_memory_engine.mjs`, `lib/memory_wiki_adapter.mjs`, `lib/memory_hygiene_scanner.mjs`, `lib/unified_audit_ledger.mjs` | Zone-partitioned memory lifecycle, poison scanner, and unified hash-linked audit log |
 | **Operator UI** | `dashboard/index.html`, `dashboard/dashboard.js`, `lib/dashboard.mjs` | Calm local dashboard centered on Operator Inbox, status, budgets, and inspectable receipts |
-| **Architecture & Threat Docs** | [`DESIGN.md`](DESIGN.md), [`docs/threat_model.md`](docs/threat_model.md), [`docs/workflows_and_state_machines.md`](docs/workflows_and_state_machines.md), [`docs/a2a_council_hitl_walkthrough.md`](docs/a2a_council_hitl_walkthrough.md), [`REPO_GUIDE.md`](REPO_GUIDE.md), [`RUNBOOK.md`](RUNBOOK.md), [`MODEL_INVENTORY.md`](MODEL_INVENTORY.md) | Canonical design state, unified 6-surface threat model, workflow catalog, live A2A-Council-HITL walkthrough, runbook, and model roster |
+| **Architecture & Threat Docs** | [`DESIGN.md`](DESIGN.md), [`docs/doctrine_to_code_map.md`](docs/doctrine_to_code_map.md), [`docs/threat_model.md`](docs/threat_model.md), [`docs/workflows_and_state_machines.md`](docs/workflows_and_state_machines.md), [`docs/a2a_council_hitl_walkthrough.md`](docs/a2a_council_hitl_walkthrough.md), [`REPO_GUIDE.md`](REPO_GUIDE.md), [`RUNBOOK.md`](RUNBOOK.md), [`MODEL_INVENTORY.md`](MODEL_INVENTORY.md) | Canonical design state, self-auditing doctrine-to-code map, unified 6-surface threat model, workflow catalog, live A2A-Council-HITL walkthrough, runbook, and model roster |
 | **Planning & Governance** | [`NEXT.md`](NEXT.md), [`CONSTITUTION.md`](CONSTITUTION.md), [`PROMPT_CORE.md`](PROMPT_CORE.md), [`docs/external_pattern_license_audit.md`](docs/external_pattern_license_audit.md), [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md) | Completed/open work ledger, behavioral core, and clean-room license provenance |
 
 ---

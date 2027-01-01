@@ -11,6 +11,7 @@ const REQUIRED_FILES = [
   "identity/personas/USER.md",
   "PROMPT_CORE.md",
   "INTERACTION_NORMS.md",
+  "docs/doctrine_to_code_map.md",
 ];
 const ACTIVE_DIRS = ["context-packs", "identity/personas", "skills", "docs"];
 const RETIRED_REFERENCES = ["HEARTBEAT.md", "GOVERNANCE.md"];
@@ -101,6 +102,82 @@ for (const abs of listMarkdownFiles()) {
     if (!fs.existsSync(resolved)) issues.push(`${rel}: broken local link '${parsed.target}'`);
   }
 }
+
+function collectLiveRuntimeReachableModules() {
+  const visited = new Set();
+  const queue = ["agent_server.mjs", "worker.mjs"];
+  const importRe = /(?:import|export)\s+(?:[^"']*?\s+from\s+)?["'](\.[^"']+\.mjs)["']|import\(\s*["'](\.[^"']+\.mjs)["']\s*\)/g;
+
+  while (queue.length > 0) {
+    const rel = queue.shift().replace(/\\/g, "/");
+    if (visited.has(rel)) continue;
+    const abs = path.join(ROOT, rel);
+    if (!fs.existsSync(abs)) continue;
+    visited.add(rel);
+    const src = fs.readFileSync(abs, "utf8");
+    for (const match of src.matchAll(importRe)) {
+      const spec = match[1] || match[2];
+      if (!spec) continue;
+      const nextRel = path.relative(ROOT, path.resolve(path.dirname(abs), spec)).replace(/\\/g, "/");
+      if (!visited.has(nextRel)) queue.push(nextRel);
+    }
+  }
+  return visited;
+}
+
+function validateDoctrineToCodeMap(issuesList) {
+  const mapPath = path.join(ROOT, "docs/doctrine_to_code_map.md");
+  if (!fs.existsSync(mapPath)) return;
+  const mapText = fs.readFileSync(mapPath, "utf8");
+  const pkg = JSON.parse(fs.readFileSync(path.join(ROOT, "package.json"), "utf8"));
+  const pkgScripts = pkg.scripts || {};
+  const liveModules = collectLiveRuntimeReachableModules();
+  const mountedSources = [
+    fs.readFileSync(path.join(ROOT, "agent_server.mjs"), "utf8"),
+    fs.readFileSync(path.join(ROOT, "lib/dashboard.mjs"), "utf8"),
+  ].join("\n");
+
+  for (const line of mapText.split(/\r?\n/)) {
+    if (!line.trim().startsWith("|")) continue;
+    const cells = line.split("|").slice(1, -1).map((c) => c.trim());
+    if (cells.length < 4) continue;
+    const [, statusCell, surfaceCell, cmdCell] = cells;
+
+    // Verify all backticked npm run <script> commands exist in package.json
+    for (const cmdMatch of cmdCell.matchAll(/npm run ([a-z0-9:_-]+)/gi)) {
+      const scriptName = cmdMatch[1];
+      if (!Object.prototype.hasOwnProperty.call(pkgScripts, scriptName)) {
+        issuesList.push(`docs/doctrine_to_code_map.md: unknown npm script 'npm run ${scriptName}'`);
+      }
+    }
+
+    if (statusCell === "`runtime-enforced (live)`") {
+      for (const tokenMatch of surfaceCell.matchAll(/`([^`]+)`/g)) {
+        const token = tokenMatch[1].trim();
+        if (token.endsWith(".mjs")) {
+          if (!fs.existsSync(path.join(ROOT, token))) {
+            issuesList.push(`docs/doctrine_to_code_map.md: missing live module '${token}'`);
+          } else if (!liveModules.has(token)) {
+            issuesList.push(`docs/doctrine_to_code_map.md: '${token}' is marked runtime-enforced (live) but is not imported by agent_server.mjs or worker.mjs`);
+          }
+        } else if (token.startsWith("/")) {
+          if (!mountedSources.includes(`"${token}"`) && !mountedSources.includes(`'${token}'`)) {
+            issuesList.push(`docs/doctrine_to_code_map.md: route '${token}' is marked runtime-enforced (live) but not mounted in agent_server.mjs or lib/dashboard.mjs`);
+          }
+        }
+      }
+    } else if (statusCell.startsWith("`runtime-enforced")) {
+      for (const tokenMatch of surfaceCell.matchAll(/`([^`]+\.mjs)`/g)) {
+        const token = tokenMatch[1].trim();
+        if (!fs.existsSync(path.join(ROOT, token))) {
+          issuesList.push(`docs/doctrine_to_code_map.md: missing module '${token}'`);
+        }
+      }
+    }
+  }
+}
+
+validateDoctrineToCodeMap(issues);
 
 if (issues.length) {
   console.error(`DOC_REFERENCE_CHECK_FAILED\n${issues.map((issue) => `- ${issue}`).join("\n")}`);

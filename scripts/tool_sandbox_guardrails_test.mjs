@@ -23,7 +23,7 @@ import {
   verifyToolGuardrailReceipt,
   executeGuardedToolJob,
 } from "../lib/tool_guardrails_middleware.mjs";
-import { runToolJob, runGuardedToolJob } from "../lib/tools.mjs";
+import { runToolJob, runGuardedToolJob, validateExternalUrl } from "../lib/tools.mjs";
 import { CONSISTENCY_CLASSES } from "../lib/consistency_boundary.mjs";
 
 console.log("==================================================");
@@ -84,6 +84,13 @@ console.log("[Test 2] Trust zone capability & tool authorization...");
   assert.equal(isToolAllowedInZone("read_contract", "operator"), true);
   assert.equal(isToolAllowedInZone("shell", "operator"), true);
   assert.equal(isToolAllowedInZone("custom_diagnostic", "operator"), true);
+
+  // outside_contact & trusted_collaborator explicit policies + fail-closed unknown zone
+  assert.equal(isToolAllowedInZone("http_get", "outside_contact"), true);
+  assert.equal(isToolAllowedInZone("read_contract", "outside_contact"), false);
+  assert.equal(isToolAllowedInZone("read_contract", "trusted_collaborator"), true);
+  assert.equal(isToolAllowedInZone("exec", "trusted_collaborator"), false);
+  assert.equal(isToolAllowedInZone("http_get", "bogus_unknown_zone"), false, "Unknown trust zone must fail closed");
 }
 console.log("[PASS] Trust zone authorization matrix verified.");
 
@@ -255,6 +262,25 @@ async function runEndToEndTests() {
       return true;
     }
   );
+
+  // Even when DIZZY_TOOL_ALLOW_LOCALHOST=1 is enabled globally, paid_public & outside_contact MUST block localhost SSRF
+  const prevAllowLocal = process.env.DIZZY_TOOL_ALLOW_LOCALHOST;
+  process.env.DIZZY_TOOL_ALLOW_LOCALHOST = "1";
+  try {
+    await assert.rejects(
+      () => validateExternalUrl("http://127.0.0.1:3000/health", { trustZone: "paid_public" }),
+      /Localhost URLs are forbidden in trust zone 'paid_public'/
+    );
+    await assert.rejects(
+      () => validateExternalUrl("http://127.0.0.1:3000/health", { trustZone: "outside_contact" }),
+      /Localhost URLs are forbidden in trust zone 'outside_contact'/
+    );
+    const privOk = await validateExternalUrl("http://127.0.0.1:3000/health", { trustZone: "private_self" });
+    assert.equal(privOk.hostname, "127.0.0.1");
+  } finally {
+    if (prevAllowLocal === undefined) delete process.env.DIZZY_TOOL_ALLOW_LOCALHOST;
+    else process.env.DIZZY_TOOL_ALLOW_LOCALHOST = prevAllowLocal;
+  }
 }
 
 await runEndToEndTests();

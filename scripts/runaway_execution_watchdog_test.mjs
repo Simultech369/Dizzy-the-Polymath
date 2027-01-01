@@ -132,7 +132,18 @@ console.log("[RUNAWAY_WATCHDOG_TEST] Starting test suite...");
   assert.ok(tripRes.receipt.hitl_checkpoint_id);
   assert.equal(verifyRunawaySpinReceipt(tripRes.receipt), true);
 
-  console.log("  [PASS] Test 6: Escalation to HITL checkpoint confirmed");
+  // Verify HITL checkpoint captured non-empty actionPayload AND subsequent step does NOT mint duplicate checkpoints
+  const chk = hitlGateway.checkpoints.get(tripRes.receipt.hitl_checkpoint_id);
+  assert.ok(chk, "Checkpoint must exist in HitlApprovalGateway");
+  assert.equal(chk.action_payload.reason_code, "REPEATED_IDENTICAL_ACTION_SPIN");
+  const checkpointCountAfterTrip = hitlGateway.checkpoints.size;
+  const postEscalation = watchdog.recordStep({ tool: "retry_query", args: { q: "again" }, stateDelta: { a: 3 } });
+  assert.equal(postEscalation.ok, false);
+  assert.equal(postEscalation.status, "ESCALATED_HITL");
+  assert.equal(postEscalation.already_halted, true);
+  assert.equal(hitlGateway.checkpoints.size, checkpointCountAfterTrip, "Must not mint duplicate HITL checkpoints once ESCALATED_HITL");
+
+  console.log("  [PASS] Test 6: Escalation to HITL checkpoint confirmed (payload bound, zero flood)");
 }
 
 // Test 7: Operator reset and resumption

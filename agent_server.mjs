@@ -64,6 +64,10 @@ import { HitlApprovalGateway } from "./lib/hitl_approval_gateway.mjs";
 import { CostKillSwitch } from "./lib/cost_kill_switch.mjs";
 import { RunawayExecutionWatchdog } from "./lib/runaway_execution_watchdog.mjs";
 import { UnifiedAuditLedger } from "./lib/unified_audit_ledger.mjs";
+import {
+  compareTrajectories,
+  hydrateTrajectorySessionFromAuditReplay,
+} from "./lib/trajectory_replay_debugger.mjs";
 import { EventTriggerRouter } from "./lib/event_trigger_router.mjs";
 import { OperatorInboxStore } from "./lib/operator_inbox.mjs";
 import {
@@ -181,14 +185,7 @@ function isDashboardRoute(pathname) {
     || pathname === "/api/operator-execute"
     || pathname === "/api/operator/router-divisions"
     || pathname === "/api/operator/resolve-containment"
-    || pathname === "/api/operator/friction-telemetry"
-    || pathname === "/api/operator/quarantined-bridges"
-    || pathname === "/api/operator/quarantined-bridges/accept"
-    || pathname === "/api/operator/quarantined-bridges/reject"
-    || pathname === "/api/operator/prune-continuity"
-    || pathname === "/api/operator/prune-receipts"
     || pathname === "/api/operator/receipts-telemetry"
-    || pathname === "/api/operator/run-scenario-simulation"
     || pathname === "/api/operator/tension-map"
     || pathname === "/api/operator/job-opportunities"
     || pathname === "/api/operator/council-bridge-status"
@@ -202,14 +199,13 @@ function isDashboardRoute(pathname) {
     || pathname === "/api/operator/a2a/dispatch-next"
     || pathname === "/api/operator/a2a/receipts"
     || pathname === "/api/operator/audit-replay"
+    || pathname === "/api/operator/trajectory-replay"
+    || pathname === "/api/operator/trajectory-replay/compare"
     || pathname === "/api/operator/budget-status"
     || pathname === "/api/operator/budget-reset"
     || pathname === "/api/operator/subscriptions"
     || pathname === "/api/operator/watchdog-check"
-    || pathname === "/api/events/trigger"
-    || pathname === "/api/a2a/mailbox/stats"
-    || pathname === "/api/a2a/mailbox/dequeue"
-    || pathname === "/api/a2a/mailbox/ack";
+    || pathname === "/api/a2a/mailbox/stats";
 }
 
 function isDashboardPath(pathname) {
@@ -228,7 +224,7 @@ function parsePositiveInt(value, fallback) {
 }
 
 function registerDashboardFallbackRoutes(app, { enabled } = {}) {
-  for (const route of ["/dashboard", "/assets/dashboard.js", "/assets/dashboard-login.js", "/api/dashboard-data", "/api/dashboard-query", "/api/operator-continuity", "/api/operator-continuity/export", "/api/operator-continuity/audit", "/api/operator/hardware-status", "/api/operator/consensus-map", "/api/operator/sandbox-preflight", "/api/operator/tension-map", "/api/operator/job-opportunities", "/api/operator/council-bridge-status", "/api/operator/trajectory-diagnostics"]) {
+  for (const route of ["/dashboard", "/assets/dashboard.js", "/assets/dashboard-login.js", "/api/dashboard-data", "/api/dashboard-query", "/api/operator-continuity", "/api/operator-continuity/export", "/api/operator-continuity/audit", "/api/operator/hardware-status", "/api/operator/consensus-map", "/api/operator/sandbox-preflight", "/api/operator/tension-map", "/api/operator/job-opportunities", "/api/operator/council-bridge-status", "/api/operator/trajectory-diagnostics", "/api/operator/trajectory-replay"]) {
     app.get(route, (req, res) => {
       if (!enabled) return res.status(404).json({ ok: false, error: "Dashboard disabled" });
       return res.status(503).json({
@@ -247,7 +243,7 @@ function registerDashboardFallbackRoutes(app, { enabled } = {}) {
       return res.status(503).json({ ok: false, error: "Dashboard unavailable" });
     });
   }
-  for (const route of ["/api/operator-execute", "/api/operator-continuity/delete", "/api/operator-continuity/verify", "/api/operator-continuity/revoke-export", "/api/operator/signoff", "/api/operator/veto", "/api/operator/run-simulation", "/api/operator/local-review", "/api/operator/memory-decay"]) {
+  for (const route of ["/api/operator-execute", "/api/operator-continuity/delete", "/api/operator-continuity/verify", "/api/operator-continuity/revoke-export", "/api/operator/resolve-containment", "/api/operator/signoff", "/api/operator/veto", "/api/operator/run-simulation", "/api/operator/local-review", "/api/operator/memory-decay", "/api/operator/trajectory-replay/compare"]) {
     app.post(route, (req, res) => {
       if (!enabled) return res.status(404).json({ ok: false, error: "Dashboard disabled" });
       return res.status(503).json({ ok: false, error: "Dashboard unavailable" });
@@ -291,7 +287,7 @@ function createProxyExposureGuard({ authToken, deploymentMode, trustedProxies = 
   };
 }
 
-function createBrowserOriginGuard({ bindHost, allowedOrigins }) {
+function createBrowserOriginGuard({ bindHost, allowedOrigins, allowUnauthenticatedLocalControl = false }) {
   const allowlist = normalizeAllowedOrigins(allowedOrigins);
   const loopbackBinding = isLoopbackHost(bindHost);
 
@@ -307,8 +303,24 @@ function createBrowserOriginGuard({ bindHost, allowedOrigins }) {
     }
 
     const normalizedOrigin = origin.origin.toLowerCase();
-    const allowed = allowlist.has(normalizedOrigin)
-      || (loopbackBinding && isLoopbackHost(origin.hostname));
+    const method = String(req.method || "GET").toUpperCase();
+    const isSafeRead = method === "GET" || method === "HEAD" || method === "OPTIONS";
+    let loopbackOriginAllowed = loopbackBinding && isLoopbackHost(origin.hostname);
+    if (loopbackOriginAllowed && allowUnauthenticatedLocalControl && !isSafeRead) {
+      const rawHost = String(req.headers?.host || "").trim().toLowerCase();
+      try {
+        const hostUrl = new URL(`${req.protocol}://${rawHost}`);
+        const originPort = origin.port || (origin.protocol === "https:" ? "443" : "80");
+        const reqPort = hostUrl.port || (hostUrl.protocol === "https:" ? "443" : "80");
+        loopbackOriginAllowed = Boolean(rawHost)
+          && origin.protocol === hostUrl.protocol
+          && isLoopbackHost(hostUrl.hostname)
+          && originPort === reqPort;
+      } catch {
+        loopbackOriginAllowed = false;
+      }
+    }
+    const allowed = allowlist.has(normalizedOrigin) || loopbackOriginAllowed;
 
     if (!allowed) {
       return res.status(403).json({ ok: false, error: "Browser origin rejected" });
@@ -895,7 +907,7 @@ export async function createRuntime(opts = {}) {
   }));
   app.use(express.urlencoded({ extended: false, limit: "16kb" }));
   app.use(createProxyExposureGuard({ authToken, deploymentMode, trustedProxies }));
-  app.use(createBrowserOriginGuard({ bindHost, allowedOrigins }));
+  app.use(createBrowserOriginGuard({ bindHost, allowedOrigins, allowUnauthenticatedLocalControl }));
   // Apply rate limit and budget middleware
   app.use(createIngressGatewayMiddleware(ingressGateway, { deploymentMode, trustedProxies }));
 
@@ -977,12 +989,16 @@ export async function createRuntime(opts = {}) {
     if (!rawOrigin || !rawHost) return false;
     try {
       const origin = new URL(rawOrigin);
-      const originHost = origin.hostname.toLowerCase();
+      const hostUrl = new URL(`${req.protocol}://${rawHost}`);
       const originPort = origin.port || (origin.protocol === "https:" ? "443" : "80");
-      const [requestHostOnly, requestPortRaw = ""] = rawHost.split(":");
-      const requestPort = requestPortRaw || (req.protocol === "https" ? "443" : "80");
-      return origin.host.toLowerCase() === rawHost
-        || (isLoopbackHost(originHost) && isLoopbackHost(requestHostOnly) && originPort === requestPort);
+      const requestPort = hostUrl.port || (hostUrl.protocol === "https:" ? "443" : "80");
+      return origin.origin.toLowerCase() === hostUrl.origin.toLowerCase()
+        || (
+          origin.protocol === hostUrl.protocol
+          && isLoopbackHost(origin.hostname)
+          && isLoopbackHost(hostUrl.hostname)
+          && originPort === requestPort
+        );
     } catch {
       return false;
     }
@@ -1159,7 +1175,14 @@ export async function createRuntime(opts = {}) {
     hitlGateway: hitlApprovalGateway,
     escalateToHitl: true,
   });
+  const MAX_WATCHDOG_ALERTS = 100;
   const watchdogAlerts = [];
+  function pushWatchdogAlert(alert) {
+    watchdogAlerts.push(alert);
+    while (watchdogAlerts.length > MAX_WATCHDOG_ALERTS) {
+      watchdogAlerts.shift();
+    }
+  }
   const eventTriggerRouter = new EventTriggerRouter();
   const operatorInbox = new OperatorInboxStore();
 
@@ -1334,6 +1357,7 @@ export async function createRuntime(opts = {}) {
     }
   });
 
+  let dashboardCachePruner = null;
   if (!dashboardEnabled) {
     registerDashboardFallbackRoutes(app, { enabled: false });
   } else {
@@ -1352,8 +1376,26 @@ export async function createRuntime(opts = {}) {
         createDashboardSession,
         clearDashboardSession,
         requestBoundaryAuditGuard,
+        routeIdempotencyStore,
         cognitiveMemoryWikiRoot: opts.cognitiveMemoryWikiRoot || process.env.DIZZY_COGNITIVE_MEMORY_WIKI_ROOT || null,
         exportRevocationLogPath: opts.exportRevocationLogPath || undefined,
+        onDashboardAudit: (entry, req) => {
+          unifiedAuditLedger.append({
+            surface: entry.surface || "system",
+            eventType: entry.eventType || "DASHBOARD_OPERATOR_ACTION",
+            correlationId: String(
+              req?.headers?.["x-correlation-id"]
+              || entry.correlationId
+              || `dash_${Date.now()}`
+            ),
+            trustZone: "private_self",
+            workflowState: entry.workflowState || null,
+            status: entry.status || "recorded",
+            summary: entry.summary || "",
+            receiptSha256: entry.receiptSha256 || null,
+            metadata: entry.metadata || {},
+          });
+        },
         onMutateGuardReject: (validation, req) => {
           unifiedAuditLedger.append({
             surface: "security",
@@ -1387,6 +1429,9 @@ export async function createRuntime(opts = {}) {
         },
         operatorExecute: (req, body) => runAgentExecute(req, body, { route: "/api/operator-execute" }),
       });
+      if (dashboardRoutes && typeof dashboardRoutes.pruneCache === "function") {
+        dashboardCachePruner = (pruneOpts) => dashboardRoutes.pruneCache(pruneOpts);
+      }
       if (dashboardRoutes && typeof dashboardRoutes.close === "function") {
         cleanupHooks.push(() => dashboardRoutes.close());
       }
@@ -2366,7 +2411,7 @@ export async function createRuntime(opts = {}) {
     });
   });
 
-  async function enqueueTool({ tool, payload, effect, notify, idempotencyKey }) {
+  async function enqueueTool({ tool, payload, effect, notify, idempotencyKey, trustZone }) {
     if (!redisReady) {
       throw new Error("Redis not ready. Set REDIS_URL and run Redis.");
     }
@@ -2378,6 +2423,7 @@ export async function createRuntime(opts = {}) {
       maxRetries,
       notify,
       idempotencyKey,
+      trustZone,
     });
     if (Array.isArray(result)) {
       return { jobId: result[0], deduplicated: result[1] === 0 };
@@ -2408,6 +2454,43 @@ export async function createRuntime(opts = {}) {
 
       if (isMessage && !isEnvelope) {
         return res.status(400).json({ ok: false, error: "Signed A2A envelope required for mailbox admission" });
+      }
+
+      const envelopeCheck = validateMutatePayload(req.body, {
+        route: "/api/a2a/incoming",
+        allowedFields: [
+          "schema_version",
+          "envelope_id",
+          "message_id",
+          "sender_id",
+          "recipient_id",
+          "signature_algorithm",
+          "signer_key_id",
+          "signed_payload_sha256",
+          "detached_signature",
+          "timestamp",
+          "nonce",
+          "message",
+        ],
+        maxDepth: 24,
+      });
+      if (!envelopeCheck.ok) {
+        auditMutateReject({
+          route: "/api/a2a/incoming",
+          code: envelopeCheck.code,
+          rejected_fields: envelopeCheck.rejected_fields,
+          payload_sha256: sha256Hex(
+            envelopeCheck.code === "PAYLOAD_MAX_DEPTH_EXCEEDED" && req?.rawBody
+              ? String(req.rawBody)
+              : canonicalStableJson(req.body ?? null, 12)
+          ),
+        });
+        return res.status(envelopeCheck.status || 400).json({
+          ok: false,
+          code: envelopeCheck.code,
+          error: envelopeCheck.error,
+          rejected_fields: envelopeCheck.rejected_fields || [],
+        });
       }
 
       // Durable idempotency tombstone across restarts & post-ACK retries:
@@ -2475,7 +2558,7 @@ export async function createRuntime(opts = {}) {
     }
   });
 
-  app.get("/api/a2a/mailbox/stats", operatorControlAuthGuard, (req, res) => {
+  app.get("/api/a2a/mailbox/stats", operatorDashboardReadAuthGuard, (req, res) => {
     res.json({
       ok: true,
       stats: a2aMailboxQueue.getStats(),
@@ -2520,17 +2603,51 @@ export async function createRuntime(opts = {}) {
   app.post(
     "/api/operator/daemon-hygiene/prune",
     operatorDashboardMutationAuthGuard,
-    fieldGuard("/api/operator/daemon-hygiene/prune", { allowedFields: ["force"] }),
+    fieldGuard("/api/operator/daemon-hygiene/prune", { allowedFields: ["force", "idempotency_key"] }),
     async (req, res, next) => {
+    let releaseIdempotency = null;
     try {
       const force = Boolean(req.body?.force);
-      const receipt = await pruneOperationalResidue({ force });
-      res.json({
-        ok: true,
-        receipt,
+      const idem = prepareIdempotencyContext(req, {
+        route: "/api/operator/daemon-hygiene/prune",
+        fingerprintPayload: () => ({ force }),
       });
+      if (!idem.ok) {
+        return res.status(idem.status || 400).json({ ok: false, code: idem.code, error: idem.error });
+      }
+      if (idem.present) {
+        const decision = routeIdempotencyStore.begin(idem);
+        if (decision.action === "replay") {
+          res.setHeader("Idempotency-Replayed", "true");
+          return res.status(decision.status).json({ ...decision.body, idempotent_replay: true });
+        }
+        if (decision.action === "conflict") {
+          if (decision.retryAfterSec) res.setHeader("Retry-After", String(decision.retryAfterSec));
+          return res.status(decision.status).json({ ok: false, code: decision.code, error: decision.error });
+        }
+        releaseIdempotency = decision.release;
+      }
+      const receipt = await pruneOperationalResidue({
+        force,
+        cachePruner: dashboardCachePruner || undefined,
+      });
+      unifiedAuditLedger.append({
+        surface: "system",
+        eventType: "DAEMON_HYGIENE_PRUNED",
+        status: "ok",
+        summary: `Pruned operational residue (force=${force})`,
+        receiptSha256: receipt?.receipt_sha256 || null,
+      });
+      const responseBody = { ok: true, receipt };
+      if (releaseIdempotency) {
+        releaseIdempotency({ shouldCache: true, status: 200, body: responseBody });
+        releaseIdempotency = null;
+      }
+      res.json(responseBody);
     } catch (err) {
       next(err);
+    } finally {
+      if (releaseIdempotency) releaseIdempotency({ shouldCache: false });
     }
   });
 
@@ -2914,6 +3031,200 @@ export async function createRuntime(opts = {}) {
     res.json({ ok: true, replay });
   });
 
+  // Trajectory Replay Debugger & Comparative Divergence Endpoints
+  app.get("/api/operator/trajectory-replay", operatorDashboardReadAuthGuard, (req, res) => {
+    res.setHeader("Cache-Control", "no-store");
+    const correlationId = String(req.query?.correlation_id || "").trim();
+    const replay = unifiedAuditLedger.replayCorrelation(correlationId);
+    const session = hydrateTrajectorySessionFromAuditReplay(replay);
+    let forkedSnapshot = null;
+    if (req.query?.fork_at !== undefined && String(req.query.fork_at).trim() !== "") {
+      const forkStep = Number(req.query.fork_at);
+      if (!Number.isInteger(forkStep) || forkStep < 0 || forkStep >= session.hops.length) {
+        return res.status(400).json({
+          ok: false,
+          code: "INVALID_FORK_STEP_INDEX",
+          error: `fork_at must be an integer between 0 and ${Math.max(0, session.hops.length - 1)} (session has ${session.hops.length} hop(s)).`,
+        });
+      }
+      forkedSnapshot = session.forkAt(forkStep).getSnapshot();
+    }
+    return res.json({
+      ok: true,
+      correlation_id: replay.correlation_id,
+      chain_verified: replay.chain_verified,
+      session: session.getSnapshot(),
+      ...(forkedSnapshot ? { forked_session: forkedSnapshot } : {}),
+    });
+  });
+
+  app.post(
+    "/api/operator/trajectory-replay/compare",
+    operatorDashboardMutationAuthGuard,
+    fieldGuard("/api/operator/trajectory-replay/compare", {
+      allowedFields: [
+        "golden_correlation_id",
+        "candidate_correlation_id",
+        "golden_hops",
+        "candidate_hops",
+        "fork_step_index",
+        "semantic_threshold",
+        "cost_regression_tolerance",
+        "idempotency_key",
+      ],
+      maxDepth: 20,
+    }),
+    (req, res) => {
+      let releaseIdempotency = null;
+      try {
+        res.setHeader("Cache-Control", "no-store");
+        const body = req.body && typeof req.body === "object" ? req.body : {};
+        const goldenCorrelationId = String(body.golden_correlation_id || "").trim();
+        const candidateCorrelationId = String(body.candidate_correlation_id || "").trim();
+        const hasForkStep = body.fork_step_index !== undefined && body.fork_step_index !== null && String(body.fork_step_index).trim() !== "";
+        const forkStepIndex = hasForkStep ? Number(body.fork_step_index) : null;
+
+        if (hasForkStep && (!Number.isInteger(forkStepIndex) || forkStepIndex < 0)) {
+          return res.status(400).json({
+            ok: false,
+            code: "INVALID_FORK_STEP_INDEX",
+            error: "fork_step_index must be a non-negative integer when provided.",
+          });
+        }
+        if (body.golden_hops !== undefined && (!Array.isArray(body.golden_hops) || body.golden_hops.length > 500)) {
+          return res.status(400).json({
+            ok: false,
+            code: "INVALID_TRAJECTORY_HOPS",
+            error: "golden_hops must be an array of at most 500 hops.",
+          });
+        }
+        if (body.candidate_hops !== undefined && (!Array.isArray(body.candidate_hops) || body.candidate_hops.length > 500)) {
+          return res.status(400).json({
+            ok: false,
+            code: "INVALID_TRAJECTORY_HOPS",
+            error: "candidate_hops must be an array of at most 500 hops.",
+          });
+        }
+
+        const idem = prepareIdempotencyContext(req, {
+          route: "/api/operator/trajectory-replay/compare",
+          fingerprintPayload: () => ({
+            golden_correlation_id: goldenCorrelationId,
+            candidate_correlation_id: candidateCorrelationId,
+            golden_hops: body.golden_hops ?? null,
+            candidate_hops: body.candidate_hops ?? null,
+            fork_step_index: forkStepIndex,
+            semantic_threshold: body.semantic_threshold ?? null,
+            cost_regression_tolerance: body.cost_regression_tolerance ?? null,
+          }),
+        });
+        if (!idem.ok) {
+          return res.status(idem.status || 400).json({ ok: false, code: idem.code, error: idem.error });
+        }
+        if (idem.present) {
+          const decision = routeIdempotencyStore.begin(idem);
+          if (decision.action === "replay") {
+            res.setHeader("Idempotency-Replayed", "true");
+            return res.status(decision.status).json({ ...decision.body, idempotent_replay: true });
+          }
+          if (decision.action === "conflict") {
+            if (decision.retryAfterSec) res.setHeader("Retry-After", String(decision.retryAfterSec));
+            return res.status(decision.status).json({ ok: false, code: decision.code, error: decision.error });
+          }
+          releaseIdempotency = decision.release;
+        }
+
+        let goldenSession = null;
+        let goldenHops = [];
+        if (Array.isArray(body.golden_hops)) {
+          goldenHops = body.golden_hops;
+        } else {
+          goldenSession = hydrateTrajectorySessionFromAuditReplay(
+            unifiedAuditLedger.replayCorrelation(goldenCorrelationId)
+          );
+          goldenHops = goldenSession.hops;
+        }
+
+        let forkedSnapshot = null;
+        if (hasForkStep) {
+          if (!goldenSession) {
+            goldenSession = hydrateTrajectorySessionFromAuditReplay({
+              correlation_id: goldenCorrelationId || "supplied_golden",
+              steps: [],
+            });
+            for (const hop of goldenHops) goldenSession.recordHop(hop);
+          }
+          if (forkStepIndex >= goldenSession.hops.length) {
+            return res.status(400).json({
+              ok: false,
+              code: "INVALID_FORK_STEP_INDEX",
+              error: `fork_step_index ${forkStepIndex} exceeds golden trajectory hop count (${goldenSession.hops.length}).`,
+            });
+          }
+          forkedSnapshot = goldenSession.forkAt(forkStepIndex).getSnapshot();
+        }
+
+        let candidateHops = [];
+        if (Array.isArray(body.candidate_hops)) {
+          candidateHops = body.candidate_hops;
+        } else if (candidateCorrelationId) {
+          candidateHops = hydrateTrajectorySessionFromAuditReplay(
+            unifiedAuditLedger.replayCorrelation(candidateCorrelationId)
+          ).hops;
+        } else if (forkedSnapshot) {
+          candidateHops = forkedSnapshot.hops;
+        } else {
+          candidateHops = goldenHops;
+        }
+
+        const diffReceipt = compareTrajectories(goldenHops, candidateHops, {
+          semanticThreshold: Number.isFinite(Number(body.semantic_threshold))
+            ? Number(body.semantic_threshold)
+            : undefined,
+          costRegressionTolerance: Number.isFinite(Number(body.cost_regression_tolerance))
+            ? Number(body.cost_regression_tolerance)
+            : undefined,
+        });
+
+        unifiedAuditLedger.append({
+          surface: "routing",
+          eventType: "TRAJECTORY_REPLAY_COMPARED",
+          correlationId: goldenCorrelationId || candidateCorrelationId || "traj_compare",
+          status: diffReceipt.primary_classification,
+          summary: `Trajectory compare classified as ${diffReceipt.primary_classification} (${diffReceipt.divergence_count} divergence(s))`,
+          receiptSha256: diffReceipt.receipt_sha256,
+          metadata: {
+            golden_correlation_id: goldenCorrelationId || "recent_tail",
+            candidate_correlation_id: candidateCorrelationId || (forkedSnapshot ? "forked_from_golden" : "self"),
+            fork_step_index: forkStepIndex,
+            divergence_count: diffReceipt.divergence_count,
+          },
+        });
+
+        const responseBody = {
+          ok: true,
+          diff_receipt: diffReceipt,
+          golden_hop_count: goldenHops.length,
+          candidate_hop_count: candidateHops.length,
+          ...(forkedSnapshot ? { forked_session: forkedSnapshot } : {}),
+        };
+        if (releaseIdempotency) {
+          releaseIdempotency({ shouldCache: true, status: 200, body: responseBody });
+          releaseIdempotency = null;
+        }
+        return res.json(responseBody);
+      } catch (err) {
+        return res.status(400).json({
+          ok: false,
+          code: "TRAJECTORY_COMPARE_FAILED",
+          error: String(err?.message || "Failed to compare trajectories"),
+        });
+      } finally {
+        if (releaseIdempotency) releaseIdempotency({ shouldCache: false });
+      }
+    }
+  );
+
   // Spending Caps & Alerts
   app.get("/api/operator/budget-status", operatorDashboardReadAuthGuard, (req, res) => {
     res.setHeader("Cache-Control", "no-store");
@@ -2986,11 +3297,38 @@ export async function createRuntime(opts = {}) {
     "/api/operator/subscriptions",
     operatorDashboardMutationAuthGuard,
     fieldGuard("/api/operator/subscriptions", {
-      allowedFields: ["task_id", "thread_id", "worker_id", "trust_zone", "allowed_sources", "ttl_ms"],
+      allowedFields: ["task_id", "thread_id", "worker_id", "trust_zone", "allowed_sources", "ttl_ms", "idempotency_key"],
       allowTrustZone: true,
     }),
     (req, res) => {
+    let releaseIdempotency = null;
     try {
+      const idem = prepareIdempotencyContext(req, {
+        route: "/api/operator/subscriptions",
+        fingerprintPayload: () => ({
+          task_id: req.body?.task_id ?? null,
+          thread_id: req.body?.thread_id ?? null,
+          worker_id: req.body?.worker_id ?? null,
+          trust_zone: req.body?.trust_zone || "private_self",
+          allowed_sources: req.body?.allowed_sources || null,
+          ttl_ms: req.body?.ttl_ms || null,
+        }),
+      });
+      if (!idem.ok) {
+        return res.status(idem.status || 400).json({ ok: false, code: idem.code, error: idem.error });
+      }
+      if (idem.present) {
+        const decision = routeIdempotencyStore.begin(idem);
+        if (decision.action === "replay") {
+          res.setHeader("Idempotency-Replayed", "true");
+          return res.status(decision.status).json({ ...decision.body, idempotent_replay: true });
+        }
+        if (decision.action === "conflict") {
+          if (decision.retryAfterSec) res.setHeader("Retry-After", String(decision.retryAfterSec));
+          return res.status(decision.status).json({ ok: false, code: decision.code, error: decision.error });
+        }
+        releaseIdempotency = decision.release;
+      }
       const sub = eventTriggerRouter.subscribeTask({
         taskId: req.body?.task_id,
         threadId: req.body?.thread_id,
@@ -2999,14 +3337,80 @@ export async function createRuntime(opts = {}) {
         allowedSources: req.body?.allowed_sources || null,
         ttlMs: req.body?.ttl_ms || null,
       });
-      res.json({ ok: true, subscription: sub });
+      unifiedAuditLedger.append({
+        surface: "event_trigger",
+        eventType: "EVENT_SUBSCRIPTION_CREATED",
+        correlationId: sub.subscription_id,
+        trustZone: sub.trust_zone,
+        status: "subscribed",
+        summary: `Subscribed worker '${sub.worker_id}' to task='${sub.task_id || "-"}' thread='${sub.thread_id || "-"}'`,
+      });
+      const responseBody = { ok: true, subscription: sub };
+      if (releaseIdempotency) {
+        releaseIdempotency({ shouldCache: true, status: 200, body: responseBody });
+        releaseIdempotency = null;
+      }
+      res.json(responseBody);
     } catch (err) {
       res.status(400).json({ ok: false, error: String(err?.message || "Invalid subscription request") });
+    } finally {
+      if (releaseIdempotency) releaseIdempotency({ shouldCache: false });
     }
   });
 
   app.post("/api/events/trigger", operatorControlAuthGuard, async (req, res) => {
+    let releaseIdempotency = null;
     try {
+      const safetyCheck = validateMutatePayload(req.body ?? {}, {
+        route: "/api/events/trigger",
+        allowTrustZone: true,
+        maxDepth: 20,
+      });
+      if (!safetyCheck.ok) {
+        auditMutateReject({
+          route: "/api/events/trigger",
+          code: safetyCheck.code,
+          rejected_fields: safetyCheck.rejected_fields,
+          payload_sha256: sha256Hex(
+            safetyCheck.code === "PAYLOAD_MAX_DEPTH_EXCEEDED" && req?.rawBody
+              ? String(req.rawBody)
+              : canonicalStableJson(req.body ?? null, 12)
+          ),
+        });
+        return res.status(safetyCheck.status || 400).json({
+          ok: false,
+          code: safetyCheck.code,
+          error: safetyCheck.error,
+          rejected_fields: safetyCheck.rejected_fields || [],
+        });
+      }
+      const idem = prepareIdempotencyContext(req, {
+        route: "/api/events/trigger",
+        fingerprintPayload: () => ({
+          event_id: req.body?.event_id ?? null,
+          event_type: req.body?.event_type ?? null,
+          source: req.body?.source ?? null,
+          trust_zone: req.body?.trust_zone ?? null,
+          task_id: req.body?.task_id ?? null,
+          thread_id: req.body?.thread_id ?? null,
+          payload: req.body?.payload ?? null,
+        }),
+      });
+      if (!idem.ok) {
+        return res.status(idem.status || 400).json({ ok: false, code: idem.code, error: idem.error });
+      }
+      if (idem.present) {
+        const decision = routeIdempotencyStore.begin(idem);
+        if (decision.action === "replay") {
+          res.setHeader("Idempotency-Replayed", "true");
+          return res.status(decision.status).json({ ...decision.body, idempotent_replay: true });
+        }
+        if (decision.action === "conflict") {
+          if (decision.retryAfterSec) res.setHeader("Retry-After", String(decision.retryAfterSec));
+          return res.status(decision.status).json({ ok: false, code: decision.code, error: decision.error });
+        }
+        releaseIdempotency = decision.release;
+      }
       const outcome = await eventTriggerRouter.ingestEvent(req.body || {});
       unifiedAuditLedger.append({
         surface: "event_trigger",
@@ -3020,9 +3424,16 @@ export async function createRuntime(opts = {}) {
           : `Event dropped by deterministic code filter: ${outcome.drop_reason}`,
         receiptSha256: outcome.receipt.receipt_sha256,
       });
-      res.json({ ok: true, outcome });
+      const responseBody = { ok: true, outcome };
+      if (releaseIdempotency) {
+        releaseIdempotency({ shouldCache: true, status: 200, body: responseBody });
+        releaseIdempotency = null;
+      }
+      res.json(responseBody);
     } catch (err) {
       res.status(400).json({ ok: false, error: String(err?.message || "Event trigger failed") });
+    } finally {
+      if (releaseIdempotency) releaseIdempotency({ shouldCache: false });
     }
   });
 
@@ -3031,69 +3442,115 @@ export async function createRuntime(opts = {}) {
     "/api/operator/watchdog-check",
     operatorDashboardMutationAuthGuard,
     fieldGuard("/api/operator/watchdog-check", {
-      allowedFields: ["seat_health", "tool", "args", "state_delta", "summary"],
+      allowedFields: ["seat_health", "tool", "args", "state_delta", "summary", "idempotency_key"],
     }),
     (req, res) => {
-    const seatHealth = req.body?.seat_health;
-    if (seatHealth && typeof seatHealth === "object" && seatHealth.healthy === false) {
-      const seatId = normalizeIdentifier(seatHealth.seat_id || "unknown_seat", "unknown_seat");
-      const reasonMsg = normalizeFreeText(seatHealth.reason || `Unhealthy seat '${seatId}' detected`, 240);
-      const alertId = `wd_seat_${Date.now()}`;
-      watchdogAlerts.push({
-        alert_id: alertId,
-        state: "UNHEALTHY_SEAT_ESCALATED",
-        reason_code: "UNHEALTHY_SEAT",
-        message: reasonMsg,
-        correlation_id: `seat_${seatId}`,
-        timestamp: new Date().toISOString(),
+    let releaseIdempotency = null;
+    try {
+      const idem = prepareIdempotencyContext(req, {
+        route: "/api/operator/watchdog-check",
+        fingerprintPayload: () => ({
+          seat_health: req.body?.seat_health ?? null,
+          tool: req.body?.tool ?? null,
+          args: req.body?.args ?? null,
+          state_delta: req.body?.state_delta ?? null,
+          summary: req.body?.summary ?? null,
+        }),
       });
-      const entry = unifiedAuditLedger.append({
-        surface: "watchdog",
-        eventType: "WATCHDOG_UNHEALTHY_SEAT",
-        correlationId: `seat_${seatId}`,
-        status: "UNHEALTHY_SEAT_ESCALATED",
-        summary: reasonMsg,
-      });
-      return res.json({
-        ok: true,
-        watchdog: {
-          ok: false,
+      if (!idem.ok) {
+        return res.status(idem.status || 400).json({ ok: false, code: idem.code, error: idem.error });
+      }
+      if (idem.present) {
+        const decision = routeIdempotencyStore.begin(idem);
+        if (decision.action === "replay") {
+          res.setHeader("Idempotency-Replayed", "true");
+          return res.status(decision.status).json({ ...decision.body, idempotent_replay: true });
+        }
+        if (decision.action === "conflict") {
+          if (decision.retryAfterSec) res.setHeader("Retry-After", String(decision.retryAfterSec));
+          return res.status(decision.status).json({ ok: false, code: decision.code, error: decision.error });
+        }
+        releaseIdempotency = decision.release;
+      }
+      const seatHealth = req.body?.seat_health;
+      if (seatHealth && typeof seatHealth === "object" && seatHealth.healthy === false) {
+        const seatId = normalizeIdentifier(seatHealth.seat_id || "unknown_seat", "unknown_seat");
+        const reasonMsg = normalizeFreeText(seatHealth.reason || `Unhealthy seat '${seatId}' detected`, 240);
+        const alertId = `wd_seat_${Date.now()}`;
+        pushWatchdogAlert({
+          alert_id: alertId,
+          state: "UNHEALTHY_SEAT_ESCALATED",
+          reason_code: "UNHEALTHY_SEAT",
+          message: reasonMsg,
+          correlation_id: `seat_${seatId}`,
+          timestamp: new Date().toISOString(),
+        });
+        const entry = unifiedAuditLedger.append({
+          surface: "watchdog",
+          eventType: "WATCHDOG_UNHEALTHY_SEAT",
+          correlationId: `seat_${seatId}`,
           status: "UNHEALTHY_SEAT_ESCALATED",
-          seat_id: seatId,
-          error: reasonMsg,
-          audit_entry_hash: entry.entry_hash,
-        },
-      });
-    }
+          summary: reasonMsg,
+        });
+        const responseBody = {
+          ok: true,
+          watchdog: {
+            ok: false,
+            status: "UNHEALTHY_SEAT_ESCALATED",
+            seat_id: seatId,
+            error: reasonMsg,
+            audit_entry_hash: entry.entry_hash,
+          },
+        };
+        if (releaseIdempotency) {
+          releaseIdempotency({ shouldCache: true, status: 200, body: responseBody });
+          releaseIdempotency = null;
+        }
+        return res.json(responseBody);
+      }
 
-    const stepOutcome = runawayWatchdog.recordStep({
-      tool: String(req.body?.tool || "unknown_tool"),
-      args: req.body?.args || {},
-      stateDelta: req.body?.state_delta || null,
-      summary: String(req.body?.summary || ""),
-    });
-    if (!stepOutcome.ok) {
-      watchdogAlerts.push({
-        alert_id: `wd_${Date.now()}`,
-        state: stepOutcome.status,
-        reason_code: runawayWatchdog.tripReason || "spin_detected",
-        message: stepOutcome.error || "Watchdog halted non-progressing loop",
-        correlation_id: runawayWatchdog.sessionId,
-        timestamp: new Date().toISOString(),
+      const stepOutcome = runawayWatchdog.recordStep({
+        tool: String(req.body?.tool || "unknown_tool"),
+        args: req.body?.args || {},
+        stateDelta: req.body?.state_delta || null,
+        summary: String(req.body?.summary || ""),
       });
-      unifiedAuditLedger.append({
-        surface: "watchdog",
-        eventType: "WATCHDOG_HALT_OR_ESCALATION",
-        correlationId: runawayWatchdog.sessionId,
-        status: stepOutcome.status,
-        summary: stepOutcome.error || "Watchdog halted execution",
-        receiptSha256: stepOutcome.receipt?.evidence_sha256 || null,
-      });
+      if (!stepOutcome.ok && !stepOutcome.already_halted) {
+        pushWatchdogAlert({
+          alert_id: `wd_${Date.now()}`,
+          state: stepOutcome.status,
+          reason_code: runawayWatchdog.tripReason || "spin_detected",
+          message: stepOutcome.error || "Watchdog halted non-progressing loop",
+          correlation_id: runawayWatchdog.sessionId,
+          timestamp: new Date().toISOString(),
+        });
+        unifiedAuditLedger.append({
+          surface: "watchdog",
+          eventType: "WATCHDOG_HALT_OR_ESCALATION",
+          correlationId: runawayWatchdog.sessionId,
+          status: stepOutcome.status,
+          summary: stepOutcome.error || "Watchdog halted execution",
+          receiptSha256: stepOutcome.receipt?.evidence_sha256 || null,
+        });
+      }
+      const responseBody = { ok: true, watchdog: stepOutcome };
+      if (releaseIdempotency) {
+        releaseIdempotency({ shouldCache: true, status: 200, body: responseBody });
+        releaseIdempotency = null;
+      }
+      return res.json(responseBody);
+    } finally {
+      if (releaseIdempotency) releaseIdempotency({ shouldCache: false });
     }
-    return res.json({ ok: true, watchdog: stepOutcome });
   });
 
-  app.post("/api/a2a/mailbox/dequeue", operatorControlAuthGuard, (req, res) => {
+  app.post(
+    "/api/a2a/mailbox/dequeue",
+    operatorControlAuthGuard,
+    fieldGuard("/api/a2a/mailbox/dequeue", {
+      allowedFields: ["recipientId", "limit", "leaseTimeoutMs"],
+    }),
+    (req, res) => {
     try {
       const messages = a2aMailboxQueue.dequeue({
         recipientId: req.body?.recipientId,
@@ -3108,14 +3565,52 @@ export async function createRuntime(opts = {}) {
           sanitized_payload: hasPayload ? sanitizePromptInjection(msg.message.payload) : undefined,
         };
       });
+      if (projectedMessages.length > 0) {
+        unifiedAuditLedger.append({
+          surface: "a2a_mailbox",
+          eventType: "A2A_MAILBOX_DEQUEUED",
+          status: "leased",
+          summary: `Leased ${projectedMessages.length} A2A message(s) for recipient '${req.body?.recipientId || "*"}'`,
+        });
+      }
       res.json({ ok: true, messages: projectedMessages });
     } catch (error) {
       res.status(400).json({ ok: false, error: error.message });
     }
   });
 
-  app.post("/api/a2a/mailbox/ack", operatorControlAuthGuard, (req, res) => {
+  app.post(
+    "/api/a2a/mailbox/ack",
+    operatorControlAuthGuard,
+    fieldGuard("/api/a2a/mailbox/ack", {
+      allowedFields: ["messageId", "leaseToken", "outcome", "idempotency_key"],
+    }),
+    (req, res) => {
+    let releaseIdempotency = null;
     try {
+      const idem = prepareIdempotencyContext(req, {
+        route: "/api/a2a/mailbox/ack",
+        fingerprintPayload: () => ({
+          messageId: req.body?.messageId ?? null,
+          leaseToken: req.body?.leaseToken ?? null,
+          outcome: req.body?.outcome ?? null,
+        }),
+      });
+      if (!idem.ok) {
+        return res.status(idem.status || 400).json({ ok: false, code: idem.code, error: idem.error });
+      }
+      if (idem.present) {
+        const decision = routeIdempotencyStore.begin(idem);
+        if (decision.action === "replay") {
+          res.setHeader("Idempotency-Replayed", "true");
+          return res.status(decision.status).json({ ...decision.body, idempotent_replay: true });
+        }
+        if (decision.action === "conflict") {
+          if (decision.retryAfterSec) res.setHeader("Retry-After", String(decision.retryAfterSec));
+          return res.status(decision.status).json({ ok: false, code: decision.code, error: decision.error });
+        }
+        releaseIdempotency = decision.release;
+      }
       const receipt = a2aMailboxQueue.acknowledge({
         messageId: req.body?.messageId,
         leaseToken: req.body?.leaseToken,
@@ -3124,9 +3619,23 @@ export async function createRuntime(opts = {}) {
       if (receipt.ok === false) {
         return res.status(400).json({ ok: false, error: receipt.error });
       }
-      res.json({ ok: true, receipt });
+      unifiedAuditLedger.append({
+        surface: "a2a_mailbox",
+        eventType: "A2A_MAILBOX_ACKNOWLEDGED",
+        correlationId: String(req.body?.messageId || ""),
+        status: "acknowledged",
+        summary: `Acknowledged A2A lease for message '${req.body?.messageId}'`,
+      });
+      const responseBody = { ok: true, receipt };
+      if (releaseIdempotency) {
+        releaseIdempotency({ shouldCache: true, status: 200, body: responseBody });
+        releaseIdempotency = null;
+      }
+      res.json(responseBody);
     } catch (error) {
       res.status(400).json({ ok: false, error: error.message });
+    } finally {
+      if (releaseIdempotency) releaseIdempotency({ shouldCache: false });
     }
   });
 
@@ -3179,8 +3688,8 @@ export async function createRuntime(opts = {}) {
 
       const out = await handleIncomingMessage({
         message,
-        enqueue: ({ tool, payload, effect, notify }) =>
-          enqueueTool({ tool, payload, effect, notify, idempotencyKey }),
+        enqueue: ({ tool, payload, effect, notify, trustZone }) =>
+          enqueueTool({ tool, payload, effect, notify, idempotencyKey, trustZone }),
       });
 
       const capabilities = getTrustZoneCapabilities(message);
@@ -3228,7 +3737,10 @@ export async function createRuntime(opts = {}) {
     }
   });
 
-  app.post("/notify/:channel/ack", async (req, res, next) => {
+  app.post(
+    "/notify/:channel/ack",
+    fieldGuard("/notify/:channel/ack", { allowedFields: ["receipts", "idempotency_key"] }),
+    async (req, res, next) => {
     try {
       if (!redisReady) return res.status(503).json({ ok: false, error: "Redis not ready" });
       const channel = normalizeIdentifier(req.params.channel || "local", "local");
@@ -3433,8 +3945,8 @@ export async function createRuntime(opts = {}) {
         : 0;
       const out = await handleIncomingMessage({
         message,
-        enqueue: ({ tool, payload, effect, notify }) =>
-          enqueueTool({ tool, payload, effect, notify, idempotencyKey }),
+        enqueue: ({ tool, payload, effect, notify, trustZone }) =>
+          enqueueTool({ tool, payload, effect, notify, idempotencyKey, trustZone }),
         signal,
       });
       const capabilityReceipt = out?.capability_receipt || buildCapabilityReceipt(message);
@@ -3505,7 +4017,21 @@ export async function createRuntime(opts = {}) {
     }
   });
 
-  app.post("/agent/execute/stream", operatorControlAuthGuard, requestBoundaryAuditGuard, async (req, res, next) => {
+  app.post(
+    "/agent/execute/stream",
+    operatorControlAuthGuard,
+    requestBoundaryAuditGuard,
+    fieldGuard("/agent/execute/stream", {
+      allowedFields: [
+        "brief",
+        "continuity_mode",
+        "client_id",
+        "service_id",
+        "conversation_key",
+        "idempotency_key",
+      ],
+    }),
+    async (req, res, next) => {
     const rawStreamIdempotencyKey = String(req.header("idempotency-key") ?? "").trim();
     const streamId = rawStreamIdempotencyKey && /^[!-~]{1,128}$/.test(rawStreamIdempotencyKey)
       ? `agent_execute_${crypto.createHash("sha256").update(`route:/agent/execute/stream|key:${rawStreamIdempotencyKey}`, "utf8").digest("hex").toUpperCase().slice(0, 32)}`
@@ -3782,8 +4308,38 @@ export async function createRuntime(opts = {}) {
     }
   });
 
-  app.delete("/agent/continuity", operatorControlAuthGuard, async (req, res, next) => {
+  app.delete(
+    "/agent/continuity",
+    operatorControlAuthGuard,
+    fieldGuard("/agent/continuity", {
+      allowedFields: ["client_id", "service_id", "conversation_key", "idempotency_key"],
+    }),
+    async (req, res, next) => {
+    let releaseIdempotency = null;
     try {
+      const idem = prepareIdempotencyContext(req, {
+        route: "/agent/continuity",
+        fingerprintPayload: () => ({
+          client_id: req.body?.client_id ?? null,
+          service_id: req.body?.service_id ?? null,
+          conversation_key: req.body?.conversation_key ?? null,
+        }),
+      });
+      if (!idem.ok) {
+        return res.status(idem.status || 400).json({ ok: false, code: idem.code, error: idem.error });
+      }
+      if (idem.present) {
+        const decision = routeIdempotencyStore.begin(idem);
+        if (decision.action === "replay") {
+          res.setHeader("Idempotency-Replayed", "true");
+          return res.status(decision.status).json({ ...decision.body, idempotent_replay: true });
+        }
+        if (decision.action === "conflict") {
+          if (decision.retryAfterSec) res.setHeader("Retry-After", String(decision.retryAfterSec));
+          return res.status(decision.status).json({ ok: false, code: decision.code, error: decision.error });
+        }
+        releaseIdempotency = decision.release;
+      }
       const result = await deleteClientContinuity({
         client_id: req.body?.client_id,
         service_id: req.body?.service_id,
@@ -3791,9 +4347,24 @@ export async function createRuntime(opts = {}) {
         reason: "operator_delete",
       });
       if (!result.ok) return res.status(400).json(result);
+      unifiedAuditLedger.append({
+        surface: "continuity",
+        eventType: "AGENT_CONTINUITY_DELETED",
+        correlationId: `cont_del_${result.conversation_key || "unknown"}`,
+        workflowState: result.workflow_state || "deleted_by_operator",
+        status: result.deleted ? "deleted" : "noop",
+        summary: `Deleted client continuity '${result.conversation_key}' via /agent/continuity`,
+        receiptSha256: result.transition_receipt?.receipt_sha256 || null,
+      });
+      if (releaseIdempotency) {
+        releaseIdempotency({ shouldCache: true, status: 200, body: result });
+        releaseIdempotency = null;
+      }
       return res.json(result);
     } catch (e) {
       return next(e);
+    } finally {
+      if (releaseIdempotency) releaseIdempotency({ shouldCache: false });
     }
   });
 
@@ -3812,12 +4383,49 @@ export async function createRuntime(opts = {}) {
     }
   });
 
-  app.post("/agent/continuity/prune", operatorControlAuthGuard, async (req, res, next) => {
+  app.post(
+    "/agent/continuity/prune",
+    operatorControlAuthGuard,
+    fieldGuard("/agent/continuity/prune", { allowedFields: ["idempotency_key"] }),
+    async (req, res, next) => {
+    let releaseIdempotency = null;
     try {
+      const idem = prepareIdempotencyContext(req, {
+        route: "/agent/continuity/prune",
+        fingerprintPayload: () => ({ action: "prune" }),
+      });
+      if (!idem.ok) {
+        return res.status(idem.status || 400).json({ ok: false, code: idem.code, error: idem.error });
+      }
+      if (idem.present) {
+        const decision = routeIdempotencyStore.begin(idem);
+        if (decision.action === "replay") {
+          res.setHeader("Idempotency-Replayed", "true");
+          return res.status(decision.status).json({ ...decision.body, idempotent_replay: true });
+        }
+        if (decision.action === "conflict") {
+          if (decision.retryAfterSec) res.setHeader("Retry-After", String(decision.retryAfterSec));
+          return res.status(decision.status).json({ ok: false, code: decision.code, error: decision.error });
+        }
+        releaseIdempotency = decision.release;
+      }
       const result = await pruneClientContinuity();
+      unifiedAuditLedger.append({
+        surface: "continuity",
+        eventType: "AGENT_CONTINUITY_PRUNED",
+        workflowState: result?.deleted > 0 ? "pruned_expired" : "reused_scoped_context",
+        status: "pruned",
+        summary: `Pruned ${result?.deleted ?? 0} expired client continuity record(s)`,
+      });
+      if (releaseIdempotency) {
+        releaseIdempotency({ shouldCache: true, status: 200, body: result });
+        releaseIdempotency = null;
+      }
       return res.json(result);
     } catch (e) {
       return next(e);
+    } finally {
+      if (releaseIdempotency) releaseIdempotency({ shouldCache: false });
     }
   });
 

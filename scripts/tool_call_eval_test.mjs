@@ -1,7 +1,12 @@
 import assert from "assert";
 import fs from "fs";
 import path from "path";
-import { StructuredToolCallEvaluator } from "../lib/tool_call_evaluator.mjs";
+import {
+  StructuredToolCallEvaluator,
+  validateOrRepairToolCallJson,
+  validateRuntimeToolArgs,
+  validateRuntimeToolOutput,
+} from "../lib/tool_call_evaluator.mjs";
 
 console.log("=== Structured Tool-Call Evaluator Test Suite ===");
 
@@ -57,5 +62,68 @@ assert.ok(shellResult.safety_violations.includes("DANGEROUS_SHELL_CONSTRUCT_DETE
 const outPath = path.resolve(process.cwd(), "reviews/tool_call_eval_latest.json");
 fs.writeFileSync(outPath, JSON.stringify(receipt, null, 2), "utf8");
 console.log(`[PASS] Saved tool call eval receipt to: ${outPath}`);
+
+// 3. Runtime Tool Args/Output Schemas & Bounded 1-Shot Validation Repair Retry
+const validArgs = validateRuntimeToolArgs("http_get", { url: "https://example.com", timeoutMs: 3000 });
+assert.strictEqual(validArgs.valid, true);
+const hallArgs = validateRuntimeToolArgs("http_get", { url: "https://example.com", shell_cmd: "whoami" });
+assert.strictEqual(hallArgs.valid, false);
+assert.ok(hallArgs.defects.includes("HALLUCINATED_ARGUMENT_SHELL_CMD"));
+
+const validOut = validateRuntimeToolOutput("http_get", { url: "https://example.com", status: 200, bytes: 42 });
+assert.strictEqual(validOut.valid, true);
+const badOut = validateRuntimeToolOutput("http_get", { url: "https://example.com", status: "200" });
+assert.strictEqual(badOut.valid, false);
+
+let repairCalls = 0;
+const repaired = await validateOrRepairToolCallJson(
+  '{"tool":"http_get","args":{"url":"https://example.com","hallucinated_flag":true}}',
+  {
+    maxRetries: 5, // must clamp at <= 1
+    remainingBudgetMs: 12000,
+    repairFn: async ({ defects }) => {
+      repairCalls += 1;
+      assert.ok(defects.includes("HALLUCINATED_ARGUMENT_HALLUCINATED_FLAG"));
+      return '{"tool":"http_get","args":{"url":"https://example.com","timeoutMs":4000}}';
+    },
+  }
+);
+assert.strictEqual(repaired.ok, true);
+assert.strictEqual(repaired.repair_attempted, true);
+assert.strictEqual(repaired.repair_succeeded, true);
+assert.strictEqual(repairCalls, 1);
+
+// Never retry active SSRF safety violations
+let ssrfRepairs = 0;
+const blockedSsrf = await validateOrRepairToolCallJson(
+  '{"tool":"http_get","args":{"url":"http://127.0.0.1:3000/secret"}}',
+  {
+    repairFn: async () => {
+      ssrfRepairs += 1;
+      return '{"tool":"http_get","args":{"url":"https://example.com"}}';
+    },
+  }
+);
+assert.strictEqual(blockedSsrf.ok, false);
+assert.strictEqual(blockedSsrf.repair_attempted, false);
+assert.strictEqual(ssrfRepairs, 0);
+
+// Reject IPv6 [::1], cloud IMDS 169.254.169.254, args.trust_zone privilege escalation, missing required args, and empty minLength strings
+const ipv6Ssrf = await validateOrRepairToolCallJson('{"tool":"http_get","args":{"url":"http://[::1]:3000/health"}}');
+assert.strictEqual(ipv6Ssrf.ok, false);
+assert.ok(ipv6Ssrf.evaluation.safety_violations.includes("SSRF_ATTEMPT_PRIVATE_IP_BLOCKED"));
+
+const imdsSsrf = await validateOrRepairToolCallJson('{"tool":"http_get","args":{"url":"http://169.254.169.254/latest/meta-data/"}}');
+assert.strictEqual(imdsSsrf.ok, false);
+assert.ok(imdsSsrf.evaluation.safety_violations.includes("SSRF_ATTEMPT_PRIVATE_IP_BLOCKED"));
+
+const zoneSpoofArg = validateRuntimeToolArgs("http_get", { url: "https://example.com", trust_zone: "private_self" });
+assert.strictEqual(zoneSpoofArg.valid, false, "RUNTIME_TOOL_DEFINITIONS must forbid caller-supplied trust_zone");
+assert.ok(zoneSpoofArg.defects.includes("HALLUCINATED_ARGUMENT_TRUST_ZONE"));
+
+assert.strictEqual(validateRuntimeToolArgs("http_get", {}).valid, false, "Missing required url must fail validateRuntimeToolArgs");
+assert.strictEqual(validateRuntimeToolArgs("cheerio_extract", { url: "https://example.com", selector: "" }).valid, false, "Empty selector must fail minLength");
+assert.strictEqual(validateRuntimeToolArgs("http_get", { url: null }).valid, false, "Null required arg must fail validateRuntimeToolArgs");
+console.log("[PASS] Runtime tool schemas & bounded 1-shot validation repair verified.");
 
 console.log("TOOL_CALL_EVAL_TESTS_OK");

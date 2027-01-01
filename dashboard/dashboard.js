@@ -58,6 +58,23 @@ function settlePendingIdempotencyKey(slot, { clear = true } = {}) {
   if (clear) pendingClientIdempotencyKeys.delete(slot);
 }
 
+function scheduleSlowPendingAnnouncement(message, thresholdMs = 400) {
+  const delay = Number.isFinite(Number(thresholdMs)) && Number(thresholdMs) > 0 ? Number(thresholdMs) : 400;
+  let fired = false;
+  const handle = setTimeout(() => {
+    fired = true;
+    announceOperatorStatus(message);
+  }, delay);
+  return {
+    cancel() {
+      clearTimeout(handle);
+    },
+    didFire() {
+      return fired;
+    },
+  };
+}
+
 const DASHBOARD_SLASH_COMMANDS = Object.freeze({
   "/mission": "Summarize Dizzy's core mission, continuity principles, and forward horizon.",
   "/memory-rules": "Audit trust zone boundaries, memory access rules, and memory decay rules using only context available to this dispatch.",
@@ -795,13 +812,23 @@ async function exportContinuityRecord(key, button) {
 async function verifyContinuityExportSnapshot(button) {
   if (!lastExportedContinuitySnapshot || button?.disabled) return;
   const targetSnapshot = lastExportedContinuitySnapshot;
+  const targetDigest = String(targetSnapshot.export_sha256 || "export");
+  const payloadJson = JSON.stringify({ snapshot: targetSnapshot });
+  const verifySlot = `cont_verify:${targetDigest}`;
+  const idempotencyKey = acquirePendingIdempotencyKey(verifySlot, payloadJson, "verify_export", targetDigest);
   setButtonBusy(button, "Verifying...");
+  const slowPending = scheduleSlowPendingAnnouncement("Waiting for server verification of continuity export digest...");
   try {
     const verifiedResult = await fetchJson("/api/operator-continuity/verify", {
       method: "POST",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify({ snapshot: targetSnapshot }),
+      headers: {
+        "content-type": "application/json",
+        "Idempotency-Key": idempotencyKey,
+      },
+      body: payloadJson,
     });
+    slowPending.cancel();
+    settlePendingIdempotencyKey(verifySlot, { clear: true });
     if (lastExportedContinuitySnapshot !== targetSnapshot) return;
     const merged = {
       ...targetSnapshot,
@@ -811,6 +838,8 @@ async function verifyContinuityExportSnapshot(button) {
     renderExportTrace(merged, merged);
     announceOperatorStatus("Continuity export SHA-256 digest verified.");
   } catch (error) {
+    slowPending.cancel();
+    settlePendingIdempotencyKey(verifySlot, { clear: !shouldKeepIdempotencyKeyOnError(error) });
     if (lastExportedContinuitySnapshot !== targetSnapshot) return;
     if (error.body && (error.body.workflow_state === "verification_failed" || error.body.workflow_state === "revoked")) {
       const merged = {
@@ -836,18 +865,27 @@ async function revokeContinuityExportSnapshot(button) {
   if (!window.confirm(`Permanently revoke export digest ${String(targetDigest).slice(0, 16)}...? Older copies of this snapshot will fail future verification.`)) {
     return;
   }
+  const payloadJson = JSON.stringify({
+    export_sha256: targetDigest,
+    conversation_key: targetSnapshot.conversation_key || "",
+    reason: "operator_dashboard_revoked",
+    confirm: true,
+  });
+  const revokeSlot = `cont_revoke:${targetDigest}`;
+  const idempotencyKey = acquirePendingIdempotencyKey(revokeSlot, payloadJson, "revoke_export", targetDigest);
   setButtonBusy(button, "Revoking...");
+  const slowPending = scheduleSlowPendingAnnouncement("Waiting for server confirmation on export digest revocation...");
   try {
     const revoked = await fetchJson("/api/operator-continuity/revoke-export", {
       method: "POST",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify({
-        export_sha256: targetDigest,
-        conversation_key: targetSnapshot.conversation_key || "",
-        reason: "operator_dashboard_revoked",
-        confirm: true,
-      }),
+      headers: {
+        "content-type": "application/json",
+        "Idempotency-Key": idempotencyKey,
+      },
+      body: payloadJson,
     });
+    slowPending.cancel();
+    settlePendingIdempotencyKey(revokeSlot, { clear: true });
     if (lastExportedContinuitySnapshot?.export_sha256 !== targetDigest) return;
     const merged = {
       ...lastExportedContinuitySnapshot,
@@ -862,6 +900,8 @@ async function revokeContinuityExportSnapshot(button) {
     renderExportTrace(merged, revoked);
     announceOperatorStatus("Continuity export digest permanently revoked.");
   } catch (error) {
+    slowPending.cancel();
+    settlePendingIdempotencyKey(revokeSlot, { clear: !shouldKeepIdempotencyKeyOnError(error) });
     if (lastExportedContinuitySnapshot?.export_sha256 !== targetDigest) return;
     resetButton(button);
     announceOperatorStatus(`Export revocation failed: ${formatFetchError(error)}`);
@@ -873,12 +913,14 @@ async function previewCognitiveMemoryDecay(button) {
   const box = document.getElementById("memory-lifecycle-summary");
   const resultSpan = box ? box.querySelector(".memory-decay-result") : null;
   setButtonBusy(button, "Previewing...");
+  const slowPending = scheduleSlowPendingAnnouncement("Scanning cognitive memory wiki for expired entries...");
   try {
     const preview = await fetchJson("/api/operator/memory-decay", {
       method: "POST",
       headers: { "content-type": "application/json" },
       body: JSON.stringify({ dry_run: true }),
     });
+    slowPending.cancel();
     resetButton(button);
     const total = Number(preview.total_candidates || 0);
     if (resultSpan) {
@@ -891,6 +933,7 @@ async function previewCognitiveMemoryDecay(button) {
     }
     announceOperatorStatus(`Memory decay preview ready (${total} candidate entries).`);
   } catch (error) {
+    slowPending.cancel();
     resetButton(button);
     if (resultSpan) resultSpan.textContent = `Preview failed: ${formatFetchError(error)}`;
     announceOperatorStatus(`Memory decay preview failed: ${formatFetchError(error)}`);
@@ -910,6 +953,7 @@ async function commitCognitiveMemoryDecay(button) {
     "mem_decay",
     "commit"
   );
+  const slowPending = scheduleSlowPendingAnnouncement("Waiting for server confirmation on memory decay archive...");
   try {
     const committed = await fetchJson("/api/operator/memory-decay", {
       method: "POST",
@@ -919,6 +963,7 @@ async function commitCognitiveMemoryDecay(button) {
       },
       body: JSON.stringify({ dry_run: false, confirm: true }),
     });
+    slowPending.cancel();
     settlePendingIdempotencyKey(pendingKey, { clear: true });
     const receiptShort = committed.receipt?.receipt_sha256
       ? ` (receipt ${String(committed.receipt.receipt_sha256).slice(0, 12)}...)`
@@ -926,6 +971,7 @@ async function commitCognitiveMemoryDecay(button) {
     announceOperatorStatus(`Memory decay committed: ${committed.archived_count} archived, ${committed.decayed_count} decayed${receiptShort}.`);
     await loadData();
   } catch (error) {
+    slowPending.cancel();
     settlePendingIdempotencyKey(pendingKey, { clear: !shouldKeepIdempotencyKeyOnError(error) });
     resetButton(button);
     if (resultSpan) resultSpan.textContent = `Commit failed: ${formatFetchError(error)}`;
@@ -935,19 +981,32 @@ async function commitCognitiveMemoryDecay(button) {
 
 async function deleteContinuityRecord(key, button) {
   if (!window.confirm(`Revoke continuity record ${key}?`)) return;
+  const payloadJson = JSON.stringify({ conversation_key: key });
+  const deleteSlot = `cont_del:${key}`;
+  const idempotencyKey = acquirePendingIdempotencyKey(deleteSlot, payloadJson, "delete_continuity", key);
   setButtonBusy(button, "Revoking...");
   setTrace({ status: "revoking", conversation_key: key });
+  const slowPending = scheduleSlowPendingAnnouncement(`Waiting for server deletion receipt on ${key}...`);
   try {
     const result = await fetchJson("/api/operator-continuity/delete", {
       method: "POST",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify({ conversation_key: key }),
+      headers: {
+        "content-type": "application/json",
+        "Idempotency-Key": idempotencyKey,
+      },
+      body: payloadJson,
     });
+    slowPending.cancel();
+    settlePendingIdempotencyKey(deleteSlot, { clear: true });
     renderRevocationTrace(result);
     flashButtonDone(button, "Revoked");
+    announceOperatorStatus(`Continuity record ${key} deleted by server.`);
     await loadContinuityRecords();
   } catch (error) {
+    slowPending.cancel();
+    settlePendingIdempotencyKey(deleteSlot, { clear: !shouldKeepIdempotencyKeyOnError(error) });
     resetButton(button);
+    announceOperatorStatus(`Continuity deletion failed: ${formatFetchError(error)}`);
     setPanel("console-trace", `${summaryCard({
       title: "Revoke failed",
       tone: "danger",
@@ -1813,21 +1872,33 @@ function initChatSurface() {
     try {
       const provenanceToggle = document.getElementById("chat-provenance-toggle");
       const provenanceRequested = provenanceToggle?.checked === true;
+      const chatPayload = {
+        channel: "dashboard_chat",
+        text: outboundText,
+        provenance_requested: provenanceRequested,
+        runtime_context: {
+          conversation_key: conversationKey,
+          provenance_enabled: provenanceRequested,
+        },
+        ...(selection ? { selection } : {}),
+      };
+      const chatPayloadJson = JSON.stringify(chatPayload);
+      const chatIdempotencyKey = buildClientIdempotencyKey("chat_send", `${conversationKey}_${msgSeq}`);
+      const slowPending = scheduleSlowPendingAnnouncement("Waiting for selected model route and dispatch receipt...");
 
-      const response = await fetchJson("/dispatch/incoming", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          channel: "dashboard_chat",
-          text: outboundText,
-          provenance_requested: provenanceRequested,
-          runtime_context: {
-            conversation_key: conversationKey,
-            provenance_enabled: provenanceRequested,
+      let response;
+      try {
+        response = await fetchJson("/dispatch/incoming", {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            "Idempotency-Key": chatIdempotencyKey,
           },
-          ...(selection ? { selection } : {}),
-        })
-      });
+          body: chatPayloadJson,
+        });
+      } finally {
+        slowPending.cancel();
+      }
 
       const typingElem = document.getElementById(typingId);
       if (typingElem) typingElem.remove();
@@ -2798,10 +2869,12 @@ async function runAuditReplay(explicitCorrelationId = null, triggerBtn = null, o
   const activeTrigger = triggerBtn && triggerBtn !== btn ? triggerBtn : null;
   setButtonBusy(btn, "Inspecting...");
   if (activeTrigger) setButtonBusy(activeTrigger, "Inspecting...");
+  const slowPending = scheduleSlowPendingAnnouncement("Loading hash-linked audit replay from server...");
 
   try {
     const querySuffix = correlationId ? `?correlation_id=${encodeURIComponent(correlationId)}` : "";
     const data = await fetchJson(`/api/operator/audit-replay${querySuffix}`);
+    slowPending.cancel();
     if (reqSeq !== auditReplayRequestSeq) {
       if (activeTrigger) resetButton(activeTrigger);
       return;
@@ -2857,6 +2930,7 @@ async function runAuditReplay(explicitCorrelationId = null, triggerBtn = null, o
       flashButtonDone(activeTrigger, `Shown below (${events.length})`);
     }
   } catch (err) {
+    slowPending.cancel();
     if (reqSeq === auditReplayRequestSeq) {
       resultsEl.innerHTML = summaryCard({
         title: "Replay unavailable",
@@ -2869,6 +2943,93 @@ async function runAuditReplay(explicitCorrelationId = null, triggerBtn = null, o
     if (reqSeq === auditReplayRequestSeq) {
       resetButton(btn);
     }
+  }
+}
+
+async function runTrajectoryCompare() {
+  const goldenInput = document.getElementById("audit-replay-input");
+  const candidateInput = document.getElementById("trajectory-compare-candidate-input");
+  const forkInput = document.getElementById("trajectory-fork-step-input");
+  const compareBtn = document.getElementById("btn-compare-trajectory");
+  const resultsEl = document.getElementById("trajectory-compare-results");
+  if (!resultsEl || compareBtn?.disabled) return;
+
+  const goldenId = String(goldenInput?.value || "").trim();
+  const candidateId = String(candidateInput?.value || "").trim();
+  const forkRaw = String(forkInput?.value ?? "").trim();
+  const payload = {};
+  if (goldenId) payload.golden_correlation_id = goldenId;
+  if (candidateId) payload.candidate_correlation_id = candidateId;
+  if (forkRaw !== "") {
+    const parsedFork = Number(forkRaw);
+    if (!Number.isInteger(parsedFork) || parsedFork < 0) {
+      resultsEl.innerHTML = summaryCard({
+        title: "Invalid fork step index",
+        tone: "danger",
+        lines: ["Fork hop must be a non-negative whole number (0-based hop index)."],
+      });
+      announceOperatorStatus("Invalid fork step index.");
+      return;
+    }
+    payload.fork_step_index = parsedFork;
+  }
+
+  const payloadJson = JSON.stringify(payload);
+  const compareSlot = `traj_compare:${goldenId || "tail"}:${candidateId || "self"}:${forkRaw || "none"}`;
+  const idempotencyKey = acquirePendingIdempotencyKey(compareSlot, payloadJson, "traj_compare", goldenId || "tail");
+  setButtonBusy(compareBtn, "Comparing...");
+  const slowPending = scheduleSlowPendingAnnouncement("Computing trajectory divergence receipt on server...");
+
+  try {
+    const data = await fetchJson("/api/operator/trajectory-replay/compare", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "Idempotency-Key": idempotencyKey,
+      },
+      body: payloadJson,
+    });
+    slowPending.cancel();
+    settlePendingIdempotencyKey(compareSlot, { clear: true });
+
+    const diff = data?.diff_receipt || {};
+    const classification = String(diff.primary_classification || "UNKNOWN");
+    const divCount = Number(diff.divergence_count || 0);
+    const tone = classification === "PERFECT_MATCH" ? "success" : "danger";
+    const lines = Array.isArray(diff.divergences) && diff.divergences.length
+      ? diff.divergences.slice(0, 8).map((d) => `[hop ${d.step_index}] ${d.type} (${d.classification}): ${d.detail}`)
+      : ["Zero tool, argument, output, or cost divergences detected across compared hops."];
+    if (data?.forked_session) {
+      lines.unshift(`Time-travel fork snapshot '${data.forked_session.session_id}' captured ${data.forked_session.hop_count} historical hop(s).`);
+    }
+
+    resultsEl.innerHTML = `
+      ${summaryCard({
+        title: `Trajectory Diff: ${classification}`,
+        tone,
+        facts: [
+          { label: "Divergences", value: String(divCount) },
+          { label: "Golden Hops", value: String(data?.golden_hop_count ?? diff.golden_hop_count ?? 0) },
+          { label: "Candidate Hops", value: String(data?.candidate_hop_count ?? diff.candidate_hop_count ?? 0) },
+          { label: "Receipt SHA-256", value: diff.receipt_sha256 ? `${String(diff.receipt_sha256).slice(0, 16)}...` : "none" },
+        ],
+        lines,
+      })}
+      ${rawDetails("Inspect trajectory diff receipt", data, false)}
+    `;
+    resultsEl.dataset.trajectoryCompared = "1";
+    announceOperatorStatus(`Trajectory compare complete: ${classification} (${divCount} divergence(s)).`);
+  } catch (err) {
+    slowPending.cancel();
+    settlePendingIdempotencyKey(compareSlot, { clear: !shouldKeepIdempotencyKeyOnError(err) });
+    resultsEl.innerHTML = summaryCard({
+      title: "Trajectory comparison failed",
+      tone: "danger",
+      lines: [formatFetchError(err)],
+    });
+    announceOperatorStatus(`Trajectory comparison failed: ${formatFetchError(err)}`);
+  } finally {
+    resetButton(compareBtn);
   }
 }
 
@@ -2943,6 +3104,10 @@ function initOperatorCenterControls() {
   const replayBtn = document.getElementById("btn-run-audit-replay");
   if (replayBtn) {
     replayBtn.addEventListener("click", () => runAuditReplay());
+  }
+  const compareTrajBtn = document.getElementById("btn-compare-trajectory");
+  if (compareTrajBtn) {
+    compareTrajBtn.addEventListener("click", () => runTrajectoryCompare());
   }
   const replayInput = document.getElementById("audit-replay-input");
   if (replayInput) {

@@ -13,8 +13,8 @@ This does not prove hosted production readiness, public A2A interoperability, mo
 
 ## 0. Prerequisites
 
-- Node.js 20.18.1 or newer.
-- Optional for a genuine local model response: Ollama running on `127.0.0.1:11434` with at least one selectable local model such as `qwen2.5-coder:7b`, `gemma3:4b`, `mistral:latest`, or `deepseek-r1:7b`.
+- Node.js 20.19.0 or newer.
+- Optional for a genuine local model response: Ollama running on `127.0.0.1:11434` with at least one pinned selectable local model such as `lfm3:1.7b` (`lfm3_local`), `gemma3:4b` (`gemma3_local`), `qwen2.5-coder:7b` (`qwen_local`), `glm4:latest` (`glm4_local`), or `mistral:latest` (`mistral_local`).
 - No hosted provider key is required for this path.
 
 ## 1. Install

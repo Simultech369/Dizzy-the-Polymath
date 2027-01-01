@@ -16,6 +16,7 @@ import {
   POLICY_CONTAINMENT_STATES,
   CONSENSUS_REHEARSAL_STATES,
   CONSISTENCY_BOUNDARY_STATES,
+  CLIENT_CONTINUITY_STATES,
   IllegalWorkflowTransitionError,
   createHumanApprovalStateMachine,
   createStreamStateMachine,
@@ -23,11 +24,18 @@ import {
   createPolicyContainmentStateMachine,
   createConsensusRehearsalStateMachine,
   createConsistencyBoundaryStateMachine,
+  createClientContinuityStateMachine,
 } from "../lib/workflow_state_machines.mjs";
 import { HitlApprovalGateway } from "../lib/hitl_approval_gateway.mjs";
 import { StreamingLatencyTracker } from "../lib/sse_stream.mjs";
 import { ActivePolicyEngine } from "../lib/active_policy_engine.mjs";
-import { exportClientContinuity, revokeClientContinuityExport, verifyClientContinuityExport } from "../lib/client_continuity.mjs";
+import {
+  deleteClientContinuity,
+  evaluateConversationReusePolicy,
+  exportClientContinuity,
+  revokeClientContinuityExport,
+  verifyClientContinuityExport,
+} from "../lib/client_continuity.mjs";
 import { getConsensusState, signOffOperator, vetoOperator, initializeNewProposal } from "../lib/consensus.mjs";
 import { createConsistencyBoundaryMachine, transitionConsistencyState, validateConsistencyTransition } from "../lib/consistency_boundary.mjs";
 import { getSeatReviewBudget } from "../lib/model_router.mjs";
@@ -691,6 +699,35 @@ try {
     body: JSON.stringify({ export_sha256: digestB, reason: { bad: 1 }, confirm: true }),
   });
   assert.equal(badReasonRes.status, 400);
+
+  // Client Continuity State Machine: terminal deleted_by_operator / pruned_expired reject illegal resurrection
+  const ccm = createClientContinuityStateMachine({ conversationKey: "execute_client_test_a" });
+  assert.equal(ccm.state, CLIENT_CONTINUITY_STATES.CLEAN_START);
+  ccm.transition(CLIENT_CONTINUITY_STATES.REUSED_SCOPED_CONTEXT);
+  ccm.transition(CLIENT_CONTINUITY_STATES.DELETED_BY_OPERATOR);
+  assert.equal(ccm.isTerminal(), true);
+  assert.throws(
+    () => ccm.transition(CLIENT_CONTINUITY_STATES.REUSED_SCOPED_CONTEXT),
+    (err) => err instanceof IllegalWorkflowTransitionError && err.fromState === "deleted_by_operator"
+  );
+  const delOutcome = await deleteClientContinuity({
+    client_id: "fsm_del_client",
+    service_id: "fsm_del_svc",
+    historyPath: path.join(httpTmpDir, "del_hist.jsonl"),
+    conversationsDir: path.join(httpTmpDir, "del_convos"),
+    deletionPath: path.join(httpTmpDir, "del_log.jsonl"),
+  });
+  assert.equal(delOutcome.ok, true);
+  assert.equal(delOutcome.workflow_state, CLIENT_CONTINUITY_STATES.DELETED_BY_OPERATOR);
+  assert.match(delOutcome.transition_receipt.receipt_sha256, /^[a-f0-9]{64}$/);
+  assert.equal(
+    evaluateConversationReusePolicy({ trustZone: "paid_public", continuityMode: "client" }).workflow_state,
+    CLIENT_CONTINUITY_STATES.REUSED_SCOPED_CONTEXT
+  );
+  assert.equal(
+    evaluateConversationReusePolicy({ trustZone: "outside_contact", continuityMode: "client" }).workflow_state,
+    CLIENT_CONTINUITY_STATES.CLEAN_START
+  );
 
   console.log("  [PASS] Live HTTP /api/operator-continuity/verify, /revoke-export durable ledger, and /api/dashboard-data cognitive_memory verified.");
 } finally {

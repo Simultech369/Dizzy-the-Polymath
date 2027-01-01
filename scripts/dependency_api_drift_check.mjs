@@ -130,11 +130,66 @@ function main() {
     issues.push("scripts/openrouter_review.py must read provider keys from OPENROUTER_API_KEY or OPENAI_COMPAT_API_KEY.");
   }
 
-  if (!/node-version:\s*"20\.18\.1"/.test(workflow)) {
-    warnings.push("CI Node version is not visibly pinned to the supported 20.18.1 floor.");
+  if (!/node-version:\s*"20\.19\.0"/.test(workflow)) {
+    issues.push("CI Node version in .github/workflows/checks.yml must be pinned to the supported 20.19.0 floor.");
   }
-  if (!/Node\.js 20\.18\.1\+/.test(readme)) {
-    warnings.push("README no longer declares the main runtime Node.js support floor.");
+  if (!/Node\.js 20\.19\.0\+/.test(readme)) {
+    issues.push("README must declare the Node.js 20.19.0+ runtime support floor.");
+  }
+
+  try {
+    const pkg = JSON.parse(packageJsonText);
+    if (pkg?.engines?.node !== ">=20.19.0") {
+      issues.push(`package.json engines.node must be '>=20.19.0' (found '${pkg?.engines?.node || ""}')`);
+    }
+    if (!pkg?.overrides?.ws) {
+      issues.push("package.json must retain overrides.ws security floor.");
+    }
+  } catch (err) {
+    issues.push(`package.json failed JSON parse: ${err.message}`);
+  }
+
+  const sdkPkgText = read("packages/dizzy-control-plane/package.json");
+  if (!sdkPkgText) {
+    issues.push("packages/dizzy-control-plane/package.json is missing.");
+  } else {
+    try {
+      const sdkPkg = JSON.parse(sdkPkgText);
+      if (sdkPkg?.engines?.node !== ">=20.19.0") {
+        issues.push(`packages/dizzy-control-plane/package.json engines.node must be '>=20.19.0' (found '${sdkPkg?.engines?.node || ""}')`);
+      }
+      if (Object.keys(sdkPkg?.dependencies || {}).length > 0) {
+        issues.push("packages/dizzy-control-plane/package.json must retain zero runtime dependencies.");
+      }
+    } catch (err) {
+      issues.push(`packages/dizzy-control-plane/package.json failed JSON parse: ${err.message}`);
+    }
+  }
+
+  try {
+    const lock = JSON.parse(lockfile);
+    const rootLockNode = lock?.packages?.[""]?.engines?.node;
+    if (rootLockNode !== ">=20.19.0") {
+      issues.push(`package-lock.json root packages[''].engines.node must be '>=20.19.0' (found '${rootLockNode || ""}')`);
+    }
+    const parseSemverTuple = (raw) => {
+      const m = String(raw || "").match(/(\d+)(?:\.(\d+))?(?:\.(\d+))?/);
+      return m ? [Number(m[1]), Number(m[2] || 0), Number(m[3] || 0)] : null;
+    };
+    const cmpSemver = (a, b) => (a[0] - b[0]) || (a[1] - b[1]) || (a[2] - b[2]);
+    const floorTuple = [20, 19, 0];
+    for (const [pkgKey, meta] of Object.entries(lock.packages || {})) {
+      if (!pkgKey) continue;
+      const nodeEngine = String(meta?.engines?.node || "").trim();
+      if (/^(?:>=|\^)\s*\d+(?:\.\d+){0,2}$/.test(nodeEngine)) {
+        const reqTuple = parseSemverTuple(nodeEngine);
+        if (reqTuple && cmpSemver(reqTuple, floorTuple) > 0) {
+          issues.push(`package-lock.json:${pkgKey} requires Node '${nodeEngine}', exceeding repo floor '>=20.19.0'.`);
+        }
+      }
+    }
+  } catch (err) {
+    issues.push(`package-lock.json failed JSON parse: ${err.message}`);
   }
 
   if (issues.length) {
